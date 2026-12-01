@@ -1,9 +1,9 @@
 {
-  "version": "1.1.5",
+  "version": "1.1.6",
   "download_url": "dist/YikeAlbumDownloader.exe",
-  "notes": "修复更新下载卡住不动：段文件写入偏移错误、进度不动、慢速流挂死、坏镜像不轮换。",
-  "sha256": "fd1f1c2a0b02cd5178ccd012d19dfddb7cb3a23217f2b66c6d00823c44b1e015",
-  "size": 79006177,
+  "notes": "修复预计剩余时间显示天文数字；登录状态颜色；备份标记改为全量归档（不限批次，重启后也有效）。",
+  "sha256": "a7c81aa6ac1ac7cdd1b41679c5d2122c8c2b25e55bd8e6b6edc7172684c182f2",
+  "size": 79004628,
   "pub_date": "2026-12-01",
   "mandatory": false
 }

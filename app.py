@@ -18,6 +18,20 @@ from core import Database, DownloadEngine, EngineStats, YikeError, human_size
 APP_TITLE = f"一刻相册批量下载器 v{updater.LOCAL_VERSION}"
 
 
+def human_time(seconds: float) -> str:
+    """把秒数格式化成易读的时长。"""
+    seconds = int(seconds)
+    if seconds < 0:
+        return "--"
+    if seconds < 60:
+        return f"{seconds} 秒"
+    if seconds < 3600:
+        return f"{seconds // 60} 分 {seconds % 60} 秒"
+    if seconds < 86400:
+        return f"{seconds // 3600} 小时 {seconds % 3600 // 60} 分"
+    return f"{seconds // 86400} 天 {seconds % 86400 // 3600} 小时"
+
+
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -77,7 +91,8 @@ class App:
         login = ttk.LabelFrame(self.main_frame, text="1. 登录", padding=10)
         login.pack(fill="x", pady=(0, 8))
         self.var_login = tk.StringVar(value="未登录")
-        ttk.Label(login, textvariable=self.var_login, foreground="#a00").pack(side="left")
+        self.lbl_login = ttk.Label(login, textvariable=self.var_login, foreground="#a00")
+        self.lbl_login.pack(side="left")
         ttk.Button(login, text="扫码登录", command=self.on_login, width=12).pack(side="right", padx=4)
         ttk.Button(login, text="手动粘贴 Cookie", command=self.on_manual_cookie, width=16).pack(side="right", padx=4)
         ttk.Button(login, text="清除登录", command=self.on_clear_cookie, width=10).pack(side="right", padx=4)
@@ -150,7 +165,7 @@ class App:
         self.btn_start_batch = ttk.Button(batchf, text="开始本批下载", command=self.on_start_batch, width=16)
         self.btn_start_batch.grid(row=2, column=1, sticky="w", pady=(10, 0), padx=4)
         ttk.Button(batchf, text="取消分批标记", command=self.on_clear_batch, width=14).grid(row=2, column=2, sticky="w", pady=(10, 0), padx=4)
-        ttk.Button(batchf, text="本批已备份走", command=self.on_archive_batch, width=15).grid(row=2, column=3, sticky="w", pady=(10, 0), padx=4)
+        ttk.Button(batchf, text="全部标记已备份", command=self.on_archive_batch, width=15).grid(row=2, column=3, sticky="w", pady=(10, 0), padx=4)
         self.var_batch_info = tk.StringVar(value="尚未筛选")
         ttk.Label(batchf, textvariable=self.var_batch_info, foreground="#0a5a8a").grid(row=2, column=4, columnspan=3, sticky="w", pady=(10, 0))
 
@@ -232,6 +247,7 @@ class App:
     def _refresh_login_status(self) -> None:
         ok = core.cookie_is_logged_in()
         self.var_login.set("已登录（Cookie 已保存）" if ok else "未登录")
+        self.lbl_login.configure(foreground="#0a7a32" if ok else "#a00")
 
     def _refresh_stats(self, schedule: bool = True) -> None:
         # 统计刷新只从数据库读一次，速度用短时间窗口平滑
@@ -249,7 +265,13 @@ class App:
         self.pb_download["value"] = pct
         self.var_download_pct.set(f"{pct:.1f}%")
         now = time.time()
-        if self._last_time and now - self._last_time >= 0.5:
+        running = bool(self.engine and self.engine._running)
+        if not running:
+            # 没在下载时速度直接归零，避免平滑残留的极小速度算出天文数字
+            self._speed = 0.0
+            self._last_time = 0.0
+            self._last_done = done_bytes
+        elif self._last_time and now - self._last_time >= 0.5:
             instant = max(0.0, (done_bytes - self._last_done) / (now - self._last_time))
             # 指数平滑，避免速度跳动
             self._speed = self._speed * 0.6 + instant * 0.4
@@ -259,7 +281,11 @@ class App:
             self._last_time = now
             self._last_done = done_bytes
         remain = max(0, s["total_size"] - done_bytes)
-        eta = f"，预计剩余 {human_size(int(remain / self._speed))}" if self._speed > 0 and remain else ""
+        # 只有真实速度超过 1KB/s 才估算剩余时间（时长按 天/小时/分 秒 显示，不再误用容量单位）
+        if self._speed >= 1024 and remain > 0:
+            eta = f"，预计剩余 {human_time(remain / self._speed)}"
+        else:
+            eta = ""
         self.var_speed.set(f"速度：{human_size(int(self._speed))}/s{eta}")
         # 单一循环：只有一个 after 在跑，避免多个下载线程各自投递造成定时器链爆炸
         if schedule and not self._stats_loop_started:
@@ -392,22 +418,26 @@ class App:
         self.log("已取消分批标记。")
 
     def on_archive_batch(self) -> None:
-        bid = getattr(self, "current_batch_id", "")
-        if not bid:
-            messagebox.showinfo("提示", "当前没有正在进行的分批任务。")
-            return
+        # 语义：把"所有已下载、还没标记备份"的文件一次性标记为已归档——
+        # 不限于最近一批，这样之前批次漏标的、重启软件后的，都能正常补标记。
         if self.engine and self.engine._running:
             messagebox.showwarning("请先停止", "下载进行中，请先停止再标记备份。")
             return
-        st = self.db.batch_stats(bid)
-        if st.get("done", 0) == 0:
-            messagebox.showinfo("提示", "这一批还没有下载完成的文件。")
+        st = self.db.stats()
+        done = st["done"]
+        if done == 0:
+            messagebox.showinfo("提示", "没有已下载、还未标记备份的文件。\n\n"
+                                       "（如果之前已经标记过，这里显示 0 是正常的。）")
             return
-        if not messagebox.askyesno("确认", f"将本批已下载的 {st['done']} 项标记为“已备份并移走”，\n"
-                                          "之后不再校验、也不会重复下载。确认文件已备份到其他地方了吗？"):
+        if not messagebox.askyesno("确认备份",
+                                   f"共有 {done} 项已下载、还未标记备份（包括本批和之前所有批次）。\n\n"
+                                   "点“是”会把它们全部标记为“已备份并移走”：\n"
+                                   "之后不再校验本地文件、也不会重复下载。\n\n"
+                                   "请确认这些文件都已经复制到移动硬盘或其他地方了。"):
             return
-        n = self.db.archive_done(bid)
-        self.var_batch_info.set(f"本批 {n} 项已标记为已备份")
+        n = self.db.archive_done(None)
+        self.current_batch_id = ""
+        self.var_batch_info.set(f"共 {n} 项已标记为已备份")
         self._refresh_stats()
         self.log(f"已标记 {n} 项为已备份，可以继续下一批。", "ok")
 
@@ -486,7 +516,7 @@ class App:
                     self.log(f"本批结束：完成 {st['done']}，失败 {st['failed']}，剩余 {st['pending']}。", "ok")
                     if st["done"]:
                         messagebox.showinfo("本批完成", f"本批完成 {st['done']} 项，失败 {st['failed']} 项。\n\n"
-                                                        "请把已下载文件备份到其他地方，回到软件点“本批已备份走”，\n"
+                                                        "请把已下载文件备份到其他地方，回到软件点“全部标记已备份”，\n"
                                                         "然后点“预览本批 / 开始本批下载”继续下一批。")
                 else:
                     self.log("本轮下载结束。", "ok")
