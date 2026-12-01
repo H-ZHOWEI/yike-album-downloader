@@ -1,0 +1,9 @@
+{
+  "version": "1.1.1",
+  "download_url": "dist/YikeAlbumDownloader.exe",
+  "notes": "修复扫码登录后接口校验报 errno=-6：等待接口真正返回成功再保存 Cookie，兼容清单/下载接口两套参数，并补齐会话初始化。",
+  "sha256": "ee6f8be9ad83294e4b2c683c025da0edee7d01475423d1455c34329202047695",
+  "size": 79003085,
+  "pub_date": "2026-12-01",
+  "mandatory": false
+}

@@ -1,0 +1,1095 @@
+# -*- coding: utf-8 -*-
+"""一刻相册批量下载器核心模块。
+
+只读取云端数据，不会删除、修改任何云端照片或视频。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Iterable, Optional
+
+import httpx
+
+API_BASE = "https://photo.baidu.com"
+LIST_ENDPOINT = "/youai/file/v1/list"
+DOWNLOAD_ENDPOINT = "/youai/file/v2/download"
+HOME_URL = "https://photo.baidu.com/photo/web/home"
+
+APP_NAME = "YikeAlbumDownloader"
+APP_DIR = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))) / APP_NAME
+APP_DIR.mkdir(parents=True, exist_ok=True)
+COOKIE_FILE = APP_DIR / "cookies.json"
+CONFIG_FILE = APP_DIR / "config.json"
+DB_FILE = APP_DIR / "tasks.db"
+LOG_FILE = APP_DIR / "run.log"
+
+DEFAULT_CONFIG = {
+    "download_dir": r"D:\一刻相册备份",
+    "concurrency": 8,
+    "organize": "年月",
+    "scope": "全部",
+    "verify_md5": False,
+    "request_delay": 0.15,
+    "timeout": 180,
+    "retries": 3,
+    "segment_size": 8 * 1024 * 1024,
+    "batch_date_from": "",
+    "batch_date_to": "",
+    "batch_order": "最早优先",
+    "batch_max_count": 0,
+    "batch_max_gb": 0,
+    "update_url": "https://raw.githubusercontent.com/H-ZHOWEI/yike-album-downloader/main/version.json",
+    "mirrors": [
+        "https://raw.githubusercontent.com/H-ZHOWEI/yike-album-downloader/main/",
+        "https://ghproxy.net/https://raw.githubusercontent.com/H-ZHOWEI/yike-album-downloader/main/",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/H-ZHOWEI/yike-album-downloader/main/",
+    ],
+}
+
+VIDEO_EXT = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".wmv", ".flv", ".webm", ".3gp", ".mpeg", ".mpg"}
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".raw", ".cr2", ".nef"}
+INVALID_CHARS = re.compile(r'[\\/:*?"<>|\r\n\t]')
+
+
+class YikeError(Exception):
+    """通用业务异常，界面直接展示中文消息。"""
+
+
+class LoginRequired(YikeError):
+    pass
+
+
+class VipRequired(YikeError):
+    pass
+
+
+class ApiError(YikeError):
+    def __init__(self, errno: int, message: str = ""):
+        self.errno = errno
+        super().__init__(message or f"接口返回错误码 {errno}")
+
+
+class StopRequested(YikeError):
+    pass
+
+
+class SizeMismatch(YikeError):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# 配置
+# ---------------------------------------------------------------------------
+
+def load_config() -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    if CONFIG_FILE.exists():
+        try:
+            cfg.update(json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    CONFIG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Cookie
+# ---------------------------------------------------------------------------
+
+def save_cookies(cookies: list[dict], bdstoken: str = "") -> None:
+    data = {
+        "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "bdstoken": bdstoken,
+        "cookies": cookies,
+    }
+    COOKIE_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    try:
+        os.chmod(COOKIE_FILE, 0o600)
+    except Exception:
+        pass
+
+
+def load_cookie_dict() -> dict:
+    if not COOKIE_FILE.exists():
+        return {}
+    try:
+        data = json.loads(COOKIE_FILE.read_text(encoding="utf-8"))
+        cookies = data.get("cookies", [])
+        if isinstance(cookies, dict):
+            return {str(k): str(v) for k, v in cookies.items()}
+        return {c["name"]: c["value"] for c in cookies if c.get("name")}
+    except Exception:
+        return {}
+
+
+def clear_cookies() -> None:
+    COOKIE_FILE.unlink(missing_ok=True)
+
+
+def cookie_is_logged_in() -> bool:
+    c = load_cookie_dict()
+    return any("BDUSS" in k for k in c)
+
+
+def parse_manual_cookie(text: str) -> dict:
+    """支持浏览器复制的 Cookie 头，或 DevTools 导出的 JSON 数组。"""
+    text = (text or "").strip()
+    if not text:
+        raise YikeError("Cookie 内容为空")
+    if text.startswith("["):
+        try:
+            arr = json.loads(text)
+            return {c["name"]: c["value"] for c in arr if c.get("name")}
+        except Exception as exc:
+            raise YikeError("Cookie JSON 解析失败，请检查复制是否完整") from exc
+    result: dict[str, str] = {}
+    for part in text.split(";"):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        result[k.strip()] = v.strip()
+    if not any("BDUSS" in k for k in result):
+        raise YikeError("没有在 Cookie 中找到 BDUSS，请确认登录了一刻相册网页版")
+    return result
+
+
+def browser_login(status_cb: Optional[Callable[[str], None]] = None, timeout: int = 300) -> list[dict]:
+    """打开本机 Chrome/Edge 扫码登录，等接口真正返回 errno=0 再保存。必须工作线程调用。"""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise YikeError("缺少 playwright 依赖，请先安装：pip install playwright") from exc
+
+    def say(msg: str) -> None:
+        if status_cb:
+            status_cb(msg)
+
+    candidates = [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ]
+    executable = next((p for p in candidates if os.path.isfile(p)), None)
+    if executable is None:
+        raise YikeError("未找到 Chrome 或 Edge 浏览器，请安装后重试，或使用手动粘贴 Cookie")
+
+    say("正在打开浏览器，请在页面中扫码登录……")
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(
+            executable_path=executable,
+            headless=False,
+            args=["--disable-blink-features=AutomationControlled"],
+        )
+        context = browser.new_context(viewport={"width": 1280, "height": 800})
+        page = context.new_page()
+        page.goto(HOME_URL, wait_until="domcontentloaded", timeout=60000)
+        deadline = time.time() + timeout
+        client: Optional[httpx.Client] = None
+        try:
+            while time.time() < deadline:
+                cookies = context.cookies()
+                if not any("BDUSS" in c.get("name", "") for c in cookies):
+                    time.sleep(1)
+                    continue
+
+                say("已检测到登录，正在确认登录状态（可能需要十几秒）……")
+                cookie_dict = {c["name"]: c["value"] for c in cookies if c.get("name")}
+                if client is None:
+                    client = make_client(cookie_dict)
+                    warmup_session(client)
+                data = list_request(client, num=1)
+                errno = int(data.get("errno", -1))
+                if errno == 0:
+                    # 用 client 里的 Cookie 覆盖，warmup 可能补写了新 Cookie
+                    final = {c["name"]: c["value"] for c in cookies if c.get("name")}
+                    try:
+                        for c in client.cookies.jar:
+                            final[c.name] = c.value
+                    except Exception:
+                        pass
+                    bdstoken = getattr(client, "_yike_bdstoken", "")
+                    save_cookies(
+                        [{"name": k, "value": v} for k, v in final.items()],
+                        bdstoken=bdstoken,
+                    )
+                    say("登录已确认，Cookie 已保存")
+                    browser.close()
+                    return [{"name": k, "value": v} for k, v in final.items()]
+                if time.time() + 2 > deadline:
+                    break
+                time.sleep(1)
+            browser.close()
+            raise YikeError(
+                "扫码后接口一直返回登录失效（errno=-6）。\n"
+                "请在浏览器里确认已真正进入一刻相册首页，然后用“手动粘贴 Cookie”重新导入；\n"
+                "也可以先点“清除登录”再扫码一次。"
+            )
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+
+# ---------------------------------------------------------------------------
+# HTTP 客户端
+# ---------------------------------------------------------------------------
+
+def make_client(cookies: dict, timeout: int = 60) -> httpx.Client:
+    headers = {
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"),
+        "Referer": "https://photo.baidu.com/",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+    return httpx.Client(
+        cookies=cookies,
+        headers=headers,
+        follow_redirects=True,
+        timeout=httpx.Timeout(timeout, connect=20),
+    )
+
+
+# 网页端接口有过两种参数风格，自动尝试，避免 clienttype 差异导致 errno=-6
+LIST_PARAM_SETS = (
+    {"need_thumbnail": "0", "need_filter_hidden": "0"},
+    {"clienttype": "70", "need_thumbnail": "0", "need_filter_hidden": "0"},
+)
+
+
+def list_request(client: httpx.Client, num: int = 100, cursor: Optional[str] = None) -> dict:
+    """用两套参数依次尝试清单接口，返回 errno==0 的那套结果。"""
+    last: dict = {"errno": -1}
+    for base in LIST_PARAM_SETS:
+        params = dict(base)
+        params["num"] = str(num)
+        if cursor:
+            params["cursor"] = cursor
+        try:
+            resp = client.get(API_BASE + LIST_ENDPOINT, params=params, timeout=30)
+            data = resp.json()
+        except Exception as exc:
+            last = {"errno": -1, "message": str(exc)}
+            continue
+        if int(data.get("errno", -1)) == 0:
+            return data
+        last = data
+    return last
+
+
+def warmup_session(client: httpx.Client) -> str:
+    """调用一次 pan 的变量接口和用户信息接口，补齐会话 Cookie / bdstoken。"""
+    token = ""
+    try:
+        resp = client.get(
+            "https://pan.baidu.com/api/gettemplatevariable",
+            params={"fields": '["bdstoken","token","uk"]'},
+            timeout=20,
+        )
+        try:
+            token = str((resp.json().get("result") or {}).get("bdstoken") or "")
+        except Exception:
+            pass
+    except Exception:
+        pass
+    setattr(client, "_yike_bdstoken", token)
+    try:
+        client.get(API_BASE + "/youai/user/v1/getuinfo", timeout=20)
+    except Exception:
+        pass
+    return token
+
+
+def check_login(cookies: dict) -> bool:
+    if not cookies or not any("BDUSS" in k for k in cookies):
+        return False
+    client: Optional[httpx.Client] = None
+    try:
+        client = make_client(cookies)
+        warmup_session(client)
+        return int(list_request(client, num=1).get("errno", -1)) == 0
+    except Exception:
+        return False
+    finally:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# 清单拉取
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ManifestResult:
+    total: int
+    pages: int
+    photos: int
+    videos: int
+    total_size: int
+
+
+def fetch_manifest(
+    cookies: dict,
+    db: "Database",
+    scope: str = "全部",
+    delay: float = 0.15,
+    page_cb: Optional[Callable[[int, int, int], None]] = None,
+    stop_event: Optional[threading.Event] = None,
+) -> ManifestResult:
+    """用 cursor 游标翻页拉取全部条目，不依赖网页滚动或全选。"""
+    if not cookies:
+        raise LoginRequired("请先扫码登录")
+    client = make_client(cookies)
+    cursor: Optional[str] = None
+    page = 0
+    seen: set[str] = set()
+    photos = videos = 0
+    total_size = 0
+    try:
+        warmup_session(client)
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                raise StopRequested("已停止获取清单")
+            data = list_request(client, num=100, cursor=cursor)
+            errno = int(data.get("errno", -1))
+            if errno != 0:
+                if errno in (-1, -6, 31034, 211, 220):
+                    raise LoginRequired(f"登录状态已失效（errno={errno}），请点“清除登录”后重新扫码，或用手动粘贴 Cookie")
+                raise ApiError(errno, f"清单接口错误 errno={errno}")
+            items = data.get("list") or []
+            batch = []
+            for item in items:
+                fsid = str(item.get("fsid", ""))
+                if not fsid or fsid in seen:
+                    continue
+                seen.add(fsid)
+                media = media_type(item)
+                if scope == "仅照片" and media == "video":
+                    continue
+                if scope == "仅视频" and media != "video":
+                    continue
+                if media == "video":
+                    videos += 1
+                else:
+                    photos += 1
+                try:
+                    total_size += int(item.get("size") or 0)
+                except Exception:
+                    pass
+                batch.append(normalize_item(item, media))
+            if batch:
+                db.upsert_items(batch)
+            page += 1
+            if page_cb:
+                page_cb(page, len(seen), len(batch))
+            if not data.get("has_more"):
+                break
+            next_cursor = data.get("cursor")
+            if not next_cursor or str(next_cursor) == str(cursor):
+                break
+            cursor = str(next_cursor)
+            if delay:
+                time.sleep(delay)
+        db.skip_others(seen)
+        return ManifestResult(total=len(seen), pages=page, photos=photos, videos=videos, total_size=total_size)
+    finally:
+        client.close()
+
+
+def media_type(item: dict) -> str:
+    if item.get("is_video") or item.get("video_info") or item.get("media_type") == "video":
+        return "video"
+    ext = Path(str(item.get("path", ""))).suffix.lower()
+    if ext in VIDEO_EXT:
+        return "video"
+    return "image"
+
+
+def normalize_item(item: dict, media: str) -> dict:
+    extra = item.get("extra_info") or {}
+    date_text = str(extra.get("date_time") or "")
+    shoot_time = item.get("shoot_time") or item.get("create_time") or 0
+    try:
+        shoot_time = int(shoot_time)
+    except Exception:
+        shoot_time = 0
+    if not shoot_time and date_text:
+        try:
+            shoot_time = int(datetime.strptime(date_text[:19], "%Y:%m:%d %H:%M:%S").timestamp())
+        except Exception:
+            shoot_time = 0
+    path = str(item.get("path") or "")
+    ext = Path(path).suffix.lower()
+    if not ext:
+        ext = ".mp4" if media == "video" else ".jpg"
+    return {
+        "fsid": str(item.get("fsid")),
+        "path": path,
+        "name": Path(path).name or f"{item.get('fsid')}{ext}",
+        "size": int(item.get("size") or 0),
+        "md5": str(item.get("md5") or ""),
+        "date_text": date_text,
+        "shoot_time": shoot_time,
+        "media_type": media,
+        "ext": ext,
+    }
+
+
+def item_datetime(item: dict) -> Optional[datetime]:
+    text = item.get("date_text") or ""
+    if text:
+        try:
+            return datetime.strptime(text[:19], "%Y:%m:%d %H:%M:%S")
+        except ValueError:
+            pass
+    ts = item.get("shoot_time") or 0
+    if ts:
+        try:
+            if ts > 10_000_000_000:
+                ts = ts / 1000
+            return datetime.fromtimestamp(ts)
+        except Exception:
+            return None
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 数据库
+# ---------------------------------------------------------------------------
+
+class Database:
+    """SQLite 任务库：单连接 + 锁，供多线程共享。"""
+
+    def __init__(self, path: Path = DB_FILE):
+        self.path = path
+        self.lock = threading.RLock()
+        self.conn = sqlite3.connect(str(path), check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        with self.lock:
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("""
+                CREATE TABLE IF NOT EXISTS items (
+                    fsid TEXT PRIMARY KEY,
+                    path TEXT,
+                    name TEXT,
+                    size INTEGER DEFAULT 0,
+                    md5 TEXT,
+                    date_text TEXT,
+                    shoot_time INTEGER DEFAULT 0,
+                    media_type TEXT,
+                    ext TEXT,
+                    rel_path TEXT,
+                    status TEXT DEFAULT 'pending',
+                    bytes_done INTEGER DEFAULT 0,
+                    retries INTEGER DEFAULT 0,
+                    error TEXT,
+                    updated_at INTEGER DEFAULT 0,
+                    batch_id TEXT DEFAULT ''
+                )
+            """)
+            cols = {r[1] for r in self.conn.execute("PRAGMA table_info(items)").fetchall()}
+            if "batch_id" not in cols:
+                self.conn.execute("ALTER TABLE items ADD COLUMN batch_id TEXT DEFAULT ''")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_status ON items(status)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_batch ON items(batch_id)")
+            self.conn.commit()
+
+    def close(self) -> None:
+        with self.lock:
+            self.conn.close()
+
+    def upsert_items(self, items: Iterable[dict]) -> None:
+        now = int(time.time())
+        rows = []
+        for it in items:
+            rows.append((
+                it["fsid"], it.get("path", ""), it.get("name", ""), it.get("size", 0),
+                it.get("md5", ""), it.get("date_text", ""), it.get("shoot_time", 0),
+                it.get("media_type", "image"), it.get("ext", ""), "", "pending", 0, 0, "", now, "",
+            ))
+        with self.lock:
+            self.conn.executemany("""
+                INSERT INTO items (fsid,path,name,size,md5,date_text,shoot_time,media_type,ext,
+                                   rel_path,status,bytes_done,retries,error,updated_at,batch_id)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(fsid) DO UPDATE SET
+                    path=excluded.path, name=excluded.name, size=excluded.size, md5=excluded.md5,
+                    date_text=excluded.date_text, shoot_time=excluded.shoot_time,
+                    media_type=excluded.media_type, ext=excluded.ext,
+                    status=CASE WHEN items.status IN ('done','downloading') AND items.bytes_done>0
+                                THEN items.status ELSE 'pending' END,
+                    updated_at=excluded.updated_at
+            """, rows)
+            self.conn.commit()
+
+    def claim_next(self, batch_id: Optional[str] = None) -> Optional[dict]:
+        with self.lock:
+            if batch_id:
+                row = self.conn.execute("""
+                    SELECT * FROM items WHERE status='pending' AND batch_id=?
+                    ORDER BY shoot_time ASC, rowid ASC LIMIT 1
+                """, (batch_id,)).fetchone()
+            else:
+                row = self.conn.execute("""
+                    SELECT * FROM items WHERE status='pending'
+                    ORDER BY rowid ASC LIMIT 1
+                """).fetchone()
+            if row is None:
+                return None
+            self.conn.execute("UPDATE items SET status='downloading', updated_at=? WHERE fsid=?",
+                              (int(time.time()), row["fsid"]))
+            self.conn.commit()
+            return dict(row)
+
+    def mark_done(self, fsid: str, rel_path: str, size: int) -> None:
+        with self.lock:
+            self.conn.execute("""
+                UPDATE items SET status='done', bytes_done=?, rel_path=?, error='', updated_at=?
+                WHERE fsid=?
+            """, (size, rel_path, int(time.time()), fsid))
+            self.conn.commit()
+
+    def mark_failed(self, fsid: str, error: str, bytes_done: int = 0, retries: int = 0) -> None:
+        with self.lock:
+            self.conn.execute("""
+                UPDATE items SET status='failed', bytes_done=?, retries=?, error=?, updated_at=?
+                WHERE fsid=?
+            """, (bytes_done, retries, error[:500], int(time.time()), fsid))
+            self.conn.commit()
+
+    def update_progress(self, fsid: str, bytes_done: int) -> None:
+        with self.lock:
+            self.conn.execute("UPDATE items SET bytes_done=?, updated_at=? WHERE fsid=?",
+                              (bytes_done, int(time.time()), fsid))
+            self.conn.commit()
+
+    def release_claimed(self) -> None:
+        with self.lock:
+            self.conn.execute("UPDATE items SET status='pending' WHERE status='downloading'")
+            self.conn.commit()
+
+    def retry_failed(self) -> int:
+        with self.lock:
+            cur = self.conn.execute("UPDATE items SET status='pending', error='', retries=0 WHERE status='failed'")
+            self.conn.commit()
+            return cur.rowcount
+
+    @staticmethod
+    def _date_ts(text: str) -> Optional[int]:
+        text = (text or "").strip()
+        if not text:
+            return None
+        for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d"):
+            try:
+                return int(datetime.strptime(text, fmt).timestamp())
+            except ValueError:
+                continue
+        return None
+
+    def select_batch(self, filters: dict) -> dict:
+        """按筛选条件从待下载项里挑出一批，不修改数据库。"""
+        date_from = self._date_ts(filters.get("date_from", ""))
+        date_to = self._date_ts(filters.get("date_to", ""))
+        if date_to is not None:
+            date_to += 86399  # 包含结束当天全天
+        media = filters.get("media", "全部")
+        max_count = max(0, int(filters.get("max_count", 0) or 0))
+        max_bytes = int(float(filters.get("max_gb", 0) or 0) * 1024 ** 3)
+        descending = filters.get("order", "最早优先") == "最新优先"
+
+        with self.lock:
+            rows = self.conn.execute("""
+                SELECT * FROM items WHERE status='pending'
+                ORDER BY shoot_time ASC, rowid ASC
+            """).fetchall()
+        rows = [dict(r) for r in rows]
+        if descending:
+            rows.reverse()
+
+        selected: list[dict] = []
+        total_size = 0
+        oversized = 0
+        for r in rows:
+            if media == "仅照片" and r.get("media_type") == "video":
+                continue
+            if media == "仅视频" and r.get("media_type") != "video":
+                continue
+            ts = int(r.get("shoot_time") or 0)
+            if (date_from is not None or date_to is not None) and not ts:
+                continue
+            if date_from is not None and ts < date_from:
+                continue
+            if date_to is not None and ts > date_to:
+                continue
+            size = int(r.get("size") or 0)
+            if max_bytes and total_size + size > max_bytes and selected:
+                continue
+            if max_bytes and size > max_bytes:
+                oversized += 1
+                continue
+            selected.append(r)
+            total_size += size
+            if max_count and len(selected) >= max_count:
+                break
+        return {"items": selected, "count": len(selected), "size": total_size, "oversized": oversized}
+
+    def preview_batch(self, filters: dict) -> dict:
+        result = self.select_batch(filters)
+        return {"count": result["count"], "size": result["size"], "oversized": result["oversized"]}
+
+    def prepare_batch(self, filters: dict) -> dict:
+        """锁定一批待下载项，返回批次编号、数量和大小。"""
+        result = self.select_batch(filters)
+        if not result["items"]:
+            return {"batch_id": "", "count": 0, "size": 0, "oversized": result["oversized"]}
+        batch_id = str(int(time.time() * 1000))
+        fsids = [r["fsid"] for r in result["items"]]
+        with self.lock:
+            self.conn.execute("UPDATE items SET batch_id='' WHERE status='pending' AND batch_id<>''")
+            self.conn.executemany(
+                "UPDATE items SET batch_id=? WHERE fsid=? AND status='pending'",
+                [(batch_id, f) for f in fsids],
+            )
+            self.conn.commit()
+        return {"batch_id": batch_id, "count": result["count"],
+                "size": result["size"], "oversized": result["oversized"]}
+
+    def clear_batch(self) -> None:
+        with self.lock:
+            self.conn.execute("UPDATE items SET batch_id='' WHERE status='pending'")
+            self.conn.commit()
+
+    def archive_done(self, batch_id: Optional[str] = None) -> int:
+        """标记已备份并移走的文件，之后不再校验、不再计入待下载。"""
+        with self.lock:
+            if batch_id:
+                cur = self.conn.execute(
+                    "UPDATE items SET status='archived' WHERE status='done' AND batch_id=?", (batch_id,))
+            else:
+                cur = self.conn.execute("UPDATE items SET status='archived' WHERE status='done'")
+            self.conn.commit()
+            return cur.rowcount
+
+    def batch_stats(self, batch_id: str) -> dict:
+        with self.lock:
+            rows = self.conn.execute("""
+                SELECT status, COUNT(*) AS c, COALESCE(SUM(size),0) AS s
+                FROM items WHERE batch_id=? GROUP BY status
+            """, (batch_id,)).fetchall()
+        out = {"done": 0, "failed": 0, "pending": 0, "archived": 0, "size": 0}
+        for r in rows:
+            out[r["status"]] = r["c"]
+            out["size"] += r["s"]
+        return out
+
+    def skip_others(self, keep_fsids: set[str]) -> None:
+        """把不在当前下载范围内的旧记录标记为 skipped，避免误下载。"""
+        with self.lock:
+            rows = self.conn.execute("SELECT fsid FROM items").fetchall()
+            to_skip = [r["fsid"] for r in rows if r["fsid"] not in keep_fsids]
+            if to_skip:
+                self.conn.executemany(
+                    "UPDATE items SET status='skipped' WHERE fsid=? AND status NOT IN ('done','downloading')",
+                    [(f,) for f in to_skip],
+                )
+                self.conn.commit()
+
+    def reset_all(self) -> None:
+        with self.lock:
+            self.conn.execute("UPDATE items SET status='pending', bytes_done=0, rel_path='', error='', retries=0")
+            self.conn.commit()
+
+    def stats(self) -> dict:
+        with self.lock:
+            rows = self.conn.execute("""
+                SELECT status, COUNT(*) AS c, COALESCE(SUM(size),0) AS total_size,
+                       COALESCE(SUM(bytes_done),0) AS done_size
+                FROM items GROUP BY status
+            """).fetchall()
+        result = {
+            "total": 0, "total_size": 0, "done": 0, "done_size": 0,
+            "failed": 0, "pending": 0, "downloading": 0,
+        }
+        for r in rows:
+            if r["status"] == "skipped":
+                continue
+            result["total"] += r["c"]
+            result["total_size"] += r["total_size"]
+            result[r["status"]] = r["c"]
+            if r["status"] in ("done", "archived"):
+                result["done_size"] += r["done_size"]
+        return result
+
+    def failed_items(self, limit: int = 200) -> list[dict]:
+        with self.lock:
+            rows = self.conn.execute("SELECT fsid,name,error,size FROM items WHERE status='failed' LIMIT ?",
+                                     (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def all_items(self) -> list[dict]:
+        with self.lock:
+            rows = self.conn.execute("SELECT * FROM items ORDER BY rowid").fetchall()
+        return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# 下载
+# ---------------------------------------------------------------------------
+
+def rel_path_for(item: dict, organize: str) -> str:
+    dt = item_datetime(item)
+    folder = ""
+    if organize == "年月" and dt:
+        folder = dt.strftime("%Y/%Y-%m")
+    elif organize == "日期" and dt:
+        folder = dt.strftime("%Y/%Y-%m/%Y-%m-%d")
+    stem = dt.strftime("%Y%m%d_%H%M%S") if dt else "未知时间"
+    name = f"{stem}_{item['fsid']}{item.get('ext') or '.jpg'}"
+    name = INVALID_CHARS.sub("_", name)
+    return str(Path(folder) / name) if folder else name
+
+
+def get_download_link(client: httpx.Client, fsid: str) -> str:
+    last_errno = -1
+    for params in ({"fsid": fsid}, {"clienttype": "70", "fsid": fsid}):
+        try:
+            resp = client.get(API_BASE + DOWNLOAD_ENDPOINT, params=params, timeout=30)
+            data = resp.json()
+        except Exception as exc:
+            raise ApiError(-1, f"下载链接接口异常：{exc}") from exc
+        errno = int(data.get("errno", -1))
+        last_errno = errno
+        if errno == 0:
+            dlink = data.get("dlink") or ""
+            if not dlink:
+                raise ApiError(-1, "下载链接为空，请稍后重试")
+            return dlink
+        if errno == 50007:
+            raise VipRequired("该文件需要百度网盘/一刻相册会员才能下载原画质")
+        if errno in (-1, -6, 31034, 211, 220):
+            continue
+        raise ApiError(errno, f"获取下载链接失败 errno={errno}")
+    raise LoginRequired(f"登录状态已失效（errno={last_errno}），请点“清除登录”后重新扫码，或用手动粘贴 Cookie")
+
+
+def md5_of_file(path: Path, chunk: int = 4 * 1024 * 1024) -> str:
+    h = hashlib.md5()
+    with path.open("rb") as f:
+        while True:
+            b = f.read(chunk)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+@dataclass
+class EngineStats:
+    done: int = 0
+    failed: int = 0
+    bytes_done: int = 0
+    active: int = 0
+
+
+class DownloadEngine:
+    def __init__(
+        self,
+        cookies: dict,
+        db: Database,
+        cfg: dict,
+        log_cb: Optional[Callable[[str], None]] = None,
+        stats_cb: Optional[Callable[[EngineStats], None]] = None,
+        batch_id: Optional[str] = None,
+    ):
+        self.cookies = cookies
+        self.db = db
+        self.cfg = cfg
+        self.log_cb = log_cb
+        self.stats_cb = stats_cb
+        self.batch_id = batch_id or ""
+        self.stop_event = threading.Event()
+        self.pause_event = threading.Event()
+        self.stats = EngineStats()
+        self.lock = threading.Lock()
+        self._threads: list[threading.Thread] = []
+        self._running = False
+        self._last_persist = 0.0
+
+    def log(self, msg: str) -> None:
+        if self.log_cb:
+            self.log_cb(msg)
+
+    def pause(self) -> None:
+        self.pause_event.set()
+        self.log("已发出暂停指令，正在等待当前分块写完……")
+
+    def resume(self) -> None:
+        self.pause_event.clear()
+        self.log("已继续下载")
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        self.log("已发出停止指令……")
+
+    def is_paused(self) -> bool:
+        return self.pause_event.is_set()
+
+    def start(self) -> None:
+        if self._running:
+            return
+        self.stop_event.clear()
+        self.pause_event.clear()
+        self._running = True
+        n = max(1, min(32, int(self.cfg.get("concurrency", 8))))
+        self.log(f"启动 {n} 个下载线程")
+        if self.batch_id:
+            self.log(f"分批模式：只下载批次 {self.batch_id} 中的文件")
+        for i in range(n):
+            t = threading.Thread(target=self._worker, args=(i + 1,), daemon=True, name=f"yike-dl-{i+1}")
+            t.start()
+            self._threads.append(t)
+
+    def wait(self, timeout: Optional[float] = None) -> None:
+        for t in self._threads:
+            t.join(timeout)
+        self._running = False
+        with self.lock:
+            self.stats.active = 0
+        if self.stats_cb:
+            self.stats_cb(self.stats)
+
+    def _worker(self, idx: int) -> None:
+        client = make_client(self.cookies, timeout=int(self.cfg.get("timeout", 180)))
+        try:
+            while not self.stop_event.is_set():
+                while self.pause_event.is_set() and not self.stop_event.is_set():
+                    time.sleep(0.2)
+                if self.stop_event.is_set():
+                    break
+                item = self.db.claim_next(self.batch_id or None)
+                if item is None:
+                    break
+                with self.lock:
+                    self.stats.active += 1
+                try:
+                    ok = self._download_one(client, item, idx)
+                    with self.lock:
+                        if ok:
+                            self.stats.done += 1
+                        else:
+                            self.stats.failed += 1
+                except StopRequested:
+                    self.db.update_progress(item["fsid"], 0)
+                    self.db.release_claimed()
+                    break
+                finally:
+                    with self.lock:
+                        self.stats.active = max(0, self.stats.active - 1)
+                    if self.stats_cb:
+                        self.stats_cb(self.stats)
+        finally:
+            client.close()
+
+    def _download_one(self, client: httpx.Client, item: dict, idx: int) -> bool:
+        fsid = item["fsid"]
+        target_dir = Path(self.cfg["download_dir"])
+        rel = item.get("rel_path") or rel_path_for(item, self.cfg.get("organize", "年月"))
+        dest = target_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        expected = int(item.get("size") or 0)
+
+        if dest.exists() and expected and dest.stat().st_size == expected:
+            self.db.mark_done(fsid, rel, expected)
+            self.log(f"[跳过] {rel}（本地已存在且大小一致）")
+            return True
+        if dest.exists() and dest.stat().st_size >= expected and expected > 0:
+            dest.unlink(missing_ok=True)
+
+        retries = int(self.cfg.get("retries", 3))
+        last_error = "未知错误"
+        for attempt in range(1, retries + 1):
+            if self.stop_event.is_set():
+                raise StopRequested("用户停止")
+            while self.pause_event.is_set() and not self.stop_event.is_set():
+                time.sleep(0.2)
+            try:
+                dlink = get_download_link(client, fsid)
+                existing = dest.stat().st_size if dest.exists() else 0
+                headers = {}
+                mode = "wb"
+                start = 0
+                if existing and expected and 0 < existing < expected:
+                    headers["Range"] = f"bytes={existing}-"
+                    mode = "ab"
+                    start = existing
+                    self.log(f"[续传] {rel} 从第 {existing} 字节继续")
+                elif existing and expected and existing >= expected:
+                    dest.unlink(missing_ok=True)
+                    existing = 0
+
+                self.log(f"[下载] {rel}（线程{idx}{'，第' + str(attempt) + '次尝试' if attempt > 1 else ''}）")
+                with client.stream("GET", dlink, headers=headers,
+                                   timeout=httpx.Timeout(int(self.cfg.get("timeout", 180)), connect=30)) as resp:
+                    if resp.status_code == 416:
+                        # 服务端不支持该 Range，从头下载
+                        dest.unlink(missing_ok=True)
+                        existing = 0
+                        start = 0
+                        mode = "wb"
+                        headers = {}
+                        with client.stream("GET", dlink, timeout=int(self.cfg.get("timeout", 180))) as resp2:
+                            resp2.raise_for_status()
+                            start = self._write_stream(resp2, dest, mode, start, fsid, expected, rel)
+                    else:
+                        if existing and resp.status_code == 206:
+                            mode = "ab"
+                        elif existing and resp.status_code == 200:
+                            dest.unlink(missing_ok=True)
+                            mode = "wb"
+                            start = 0
+                        resp.raise_for_status()
+                        start = self._write_stream(resp, dest, mode, start, fsid, expected, rel)
+
+                actual = dest.stat().st_size if dest.exists() else 0
+                if expected and actual != expected:
+                    raise SizeMismatch(f"文件大小不符：本地 {actual} 字节，云端 {expected} 字节")
+                if self.cfg.get("verify_md5") and item.get("md5"):
+                    actual_md5 = md5_of_file(dest)
+                    if actual_md5.lower() != str(item["md5"]).lower():
+                        raise SizeMismatch("MD5 校验失败")
+                self.db.mark_done(fsid, rel, actual)
+                with self.lock:
+                    self.stats.bytes_done += actual
+                self.log(f"[完成] {rel}")
+                return True
+            except StopRequested:
+                raise
+            except (LoginRequired, VipRequired) as exc:
+                last_error = str(exc)
+                self.db.mark_failed(fsid, last_error, self._current_size(dest), attempt)
+                self.log(f"[失败] {rel}：{last_error}")
+                return False
+            except Exception as exc:
+                last_error = self._friendly_error(exc)
+                self.db.mark_failed(fsid, last_error, self._current_size(dest), attempt)
+                self.log(f"[失败] {rel}：{last_error}")
+                if attempt < retries:
+                    time.sleep(min(2 * attempt, 8))
+                if self.stop_event.is_set():
+                    raise StopRequested("用户停止")
+        self.db.mark_failed(fsid, last_error, self._current_size(dest), retries)
+        self.log(f"[放弃] {rel}：{last_error}")
+        return False
+
+    def _write_stream(self, resp, dest: Path, mode: str, start: int, fsid: str,
+                      expected: int, rel: str) -> int:
+        written = start
+        last_persist = 0.0
+        with dest.open(mode) as f:
+            for chunk in resp.iter_bytes(65536):
+                if self.stop_event.is_set():
+                    raise StopRequested("用户停止")
+                while self.pause_event.is_set() and not self.stop_event.is_set():
+                    time.sleep(0.2)
+                if self.stop_event.is_set():
+                    raise StopRequested("用户停止")
+                f.write(chunk)
+                written += len(chunk)
+                with self.lock:
+                    self.stats.bytes_done += len(chunk)
+                now = time.time()
+                if now - last_persist > 3:
+                    self.db.update_progress(fsid, written)
+                    last_persist = now
+        self.db.update_progress(fsid, written)
+        return written
+
+    @staticmethod
+    def _current_size(dest: Path) -> int:
+        try:
+            return dest.stat().st_size if dest.exists() else 0
+        except Exception:
+            return 0
+
+    @staticmethod
+    def _friendly_error(exc: Exception) -> str:
+        text = str(exc)
+        if "50007" in text:
+            return "需要会员才能下载该文件（errno=50007）"
+        if "timed out" in text.lower() or "timeout" in text.lower():
+            return "网络超时，请稍后重试"
+        if "connect" in text.lower():
+            return "连接失败，请检查网络"
+        if "403" in text:
+            return "下载链接已过期或没有权限"
+        return text[:200] or exc.__class__.__name__
+
+
+def verify_local_files(db: Database, cfg: dict, log_cb: Optional[Callable[[str], None]] = None) -> dict:
+    """检查本地已下载文件，结果写回任务库。"""
+    target = Path(cfg["download_dir"])
+    result = {"ok": 0, "missing": 0, "size_bad": 0, "md5_bad": 0}
+    for item in db.all_items():
+        if item["status"] != "done":
+            continue
+        rel = item.get("rel_path") or rel_path_for(item, cfg.get("organize", "年月"))
+        p = target / rel
+        if not p.exists():
+            result["missing"] += 1
+            db.mark_failed(item["fsid"], "本地文件不存在", 0, 0)
+            if log_cb:
+                log_cb(f"[缺失] {rel}")
+            continue
+        size = p.stat().st_size
+        if item.get("size") and size != item["size"]:
+            result["size_bad"] += 1
+            db.mark_failed(item["fsid"], f"大小不符 {size}/{item['size']}", size, 0)
+            if log_cb:
+                log_cb(f"[大小不符] {rel}")
+            continue
+        if cfg.get("verify_md5") and item.get("md5") and md5_of_file(p).lower() != item["md5"].lower():
+            result["md5_bad"] += 1
+            db.mark_failed(item["fsid"], "MD5 校验失败", size, 0)
+            if log_cb:
+                log_cb(f"[MD5不符] {rel}")
+            continue
+        result["ok"] += 1
+    if log_cb:
+        log_cb(f"校验完成：正常 {result['ok']}，缺失 {result['missing']}，大小不符 {result['size_bad']}，MD5 不符 {result['md5_bad']}")
+    return result
+
+
+def human_size(n: int) -> str:
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+
+def append_log(msg: str) -> None:
+    try:
+        with LOG_FILE.open("a", encoding="utf-8") as f:
+            f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}\n")
+    except Exception:
+        pass
