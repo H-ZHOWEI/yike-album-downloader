@@ -1114,9 +1114,33 @@ def human_size(n: int) -> str:
     return f"{n:.1f} TB"
 
 
+_LOG_BUFFER: list[str] = []
+_LOG_LOCK = threading.RLock()
+_LOG_LAST_FLUSH = 0.0
+
+
 def append_log(msg: str) -> None:
+    """缓冲写盘：下载时日志量很大，逐条开关文件会拖慢主线程，改为攒够一批再写。"""
+    global _LOG_LAST_FLUSH
+    line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}\n"
+    with _LOG_LOCK:
+        _LOG_BUFFER.append(line)
+        now = time.time()
+        if len(_LOG_BUFFER) >= 20 or (now - _LOG_LAST_FLUSH) >= 3:
+            flush_log_buffer()
+
+
+def flush_log_buffer() -> None:
+    """把缓冲的日志一次性写入磁盘。退出前调用，确保不丢。"""
+    global _LOG_LAST_FLUSH
+    with _LOG_LOCK:
+        if not _LOG_BUFFER:
+            return
+        chunk = "".join(_LOG_BUFFER)
+        _LOG_BUFFER.clear()
+        _LOG_LAST_FLUSH = time.time()
     try:
         with LOG_FILE.open("a", encoding="utf-8") as f:
-            f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}\n")
+            f.write(chunk)
     except Exception:
         pass

@@ -1,9 +1,9 @@
 {
-  "version": "1.1.3",
+  "version": "1.1.4",
   "download_url": "dist/YikeAlbumDownloader.exe",
-  "notes": "修复发现新版本时更新横幅被挤到窗口底部看不见、缺少立即更新按钮的问题。",
-  "sha256": "dccfb1758e358c42c4406e81f2c31482614fac9d56b5f517a3673b618e55129b",
-  "size": 79000700,
+  "notes": "修复开始下载后容易卡死：统计定时器链堆积、日志同步写盘死锁。",
+  "sha256": "fca5ab3920851cbee13eee9f62cf11537a0ec7ee468bd16fab35d18ad674a542",
+  "size": 79003676,
   "pub_date": "2026-12-01",
   "mandatory": false
 }

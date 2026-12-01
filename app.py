@@ -34,6 +34,7 @@ class App:
         self._last_done = 0
         self._last_time = 0.0
         self._speed = 0.0
+        self._stats_loop_started = False
         self._build_ui()
         self._apply_config_to_ui()
         self._refresh_stats()
@@ -232,7 +233,8 @@ class App:
         ok = core.cookie_is_logged_in()
         self.var_login.set("已登录（Cookie 已保存）" if ok else "未登录")
 
-    def _refresh_stats(self) -> None:
+    def _refresh_stats(self, schedule: bool = True) -> None:
+        # 统计刷新只从数据库读一次，速度用短时间窗口平滑
         s = self.db.stats()
         self.var_stats.set(
             f"总计 {s['total']} 项（{human_size(s['total_size'])}）｜"
@@ -248,7 +250,9 @@ class App:
         self.var_download_pct.set(f"{pct:.1f}%")
         now = time.time()
         if self._last_time and now - self._last_time >= 0.5:
-            self._speed = max(0.0, (done_bytes - self._last_done) / (now - self._last_time))
+            instant = max(0.0, (done_bytes - self._last_done) / (now - self._last_time))
+            # 指数平滑，避免速度跳动
+            self._speed = self._speed * 0.6 + instant * 0.4
             self._last_time = now
             self._last_done = done_bytes
         elif not self._last_time:
@@ -257,7 +261,15 @@ class App:
         remain = max(0, s["total_size"] - done_bytes)
         eta = f"，预计剩余 {human_size(int(remain / self._speed))}" if self._speed > 0 and remain else ""
         self.var_speed.set(f"速度：{human_size(int(self._speed))}/s{eta}")
-        self.root.after(500, self._refresh_stats)
+        # 单一循环：只有一个 after 在跑，避免多个下载线程各自投递造成定时器链爆炸
+        if schedule and not self._stats_loop_started:
+            self._stats_loop_started = True
+            self.root.after(500, self._tick_stats)
+
+    def _tick_stats(self) -> None:
+        """唯一的统计轮询循环。"""
+        self._refresh_stats(schedule=False)
+        self.root.after(500, self._tick_stats)
 
     # ------------------------------------------------------------ actions --
 
@@ -488,7 +500,9 @@ class App:
         self.log(msg, tag)
 
     def _stats_engine(self, stats: EngineStats) -> None:
-        self._ui(self._refresh_stats)
+        # 统计由 _tick_stats 单一循环定时刷新；这里若再投递 _refresh_stats，
+        # 每个文件完成都会开一条新的 after 链，几万个文件会把主线程拖垮。
+        pass
 
     def on_pause(self) -> None:
         if not self.engine:
@@ -630,6 +644,10 @@ class App:
     def _on_close(self) -> None:
         if self.engine:
             self.engine.stop()
+        try:
+            core.flush_log_buffer()
+        except Exception:
+            pass
         try:
             self.db.close()
         except Exception:
