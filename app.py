@@ -69,11 +69,11 @@ class App:
         self.banner.pack(fill="x")
         self.banner.pack_forget()
 
-        main = ttk.Frame(self.root, padding=(12, 4, 12, 8))
-        main.pack(fill="both", expand=True)
+        self.main_frame = ttk.Frame(self.root, padding=(12, 4, 12, 8))
+        self.main_frame.pack(fill="both", expand=True)
 
         # 登录区
-        login = ttk.LabelFrame(main, text="1. 登录", padding=10)
+        login = ttk.LabelFrame(self.main_frame, text="1. 登录", padding=10)
         login.pack(fill="x", pady=(0, 8))
         self.var_login = tk.StringVar(value="未登录")
         ttk.Label(login, textvariable=self.var_login, foreground="#a00").pack(side="left")
@@ -82,7 +82,7 @@ class App:
         ttk.Button(login, text="清除登录", command=self.on_clear_cookie, width=10).pack(side="right", padx=4)
 
         # 配置区
-        cfgf = ttk.LabelFrame(main, text="2. 下载设置", padding=10)
+        cfgf = ttk.LabelFrame(self.main_frame, text="2. 下载设置", padding=10)
         cfgf.pack(fill="x", pady=(0, 8))
         self.var_dir = tk.StringVar()
         ttk.Label(cfgf, text="保存到：").grid(row=0, column=0, sticky="w")
@@ -107,7 +107,7 @@ class App:
         cfgf.columnconfigure(1, weight=1)
 
         # 操作区
-        ops = ttk.LabelFrame(main, text="3. 获取清单并下载", padding=10)
+        ops = ttk.LabelFrame(self.main_frame, text="3. 获取清单并下载", padding=10)
         ops.pack(fill="x", pady=(0, 8))
         self.btn_manifest = ttk.Button(ops, text="① 获取完整清单", command=self.on_manifest, width=18)
         self.btn_manifest.pack(side="left", padx=4)
@@ -122,7 +122,7 @@ class App:
         ttk.Button(ops, text="打开保存目录", command=self.on_open_dir, width=14).pack(side="left", padx=4)
 
         # 分批下载区
-        batchf = ttk.LabelFrame(main, text="4. 分批下载（本地空间不够时，先下一批备份走再下下一批）", padding=10)
+        batchf = ttk.LabelFrame(self.main_frame, text="4. 分批下载（本地空间不够时，先下一批备份走再下下一批）", padding=10)
         batchf.pack(fill="x", pady=(0, 8))
         ttk.Label(batchf, text="拍摄时间从").grid(row=0, column=0, sticky="w")
         self.var_date_from = tk.StringVar()
@@ -154,7 +154,7 @@ class App:
         ttk.Label(batchf, textvariable=self.var_batch_info, foreground="#0a5a8a").grid(row=2, column=4, columnspan=3, sticky="w", pady=(10, 0))
 
         # 进度与统计
-        prog = ttk.LabelFrame(main, text="进度", padding=10)
+        prog = ttk.LabelFrame(self.main_frame, text="进度", padding=10)
         prog.pack(fill="x", pady=(0, 8))
         ttk.Label(prog, text="清单：").grid(row=0, column=0, sticky="w")
         self.pb_manifest = ttk.Progressbar(prog, mode="determinate", maximum=100)
@@ -175,7 +175,7 @@ class App:
         prog.columnconfigure(1, weight=1)
 
         # 日志
-        logf = ttk.LabelFrame(main, text="日志", padding=6)
+        logf = ttk.LabelFrame(self.main_frame, text="日志", padding=6)
         logf.pack(fill="both", expand=True)
         self.log_text = tk.Text(logf, height=14, wrap="none", font=("Consolas", 9))
         self.log_text.pack(side="left", fill="both", expand=True)
@@ -575,13 +575,15 @@ class App:
             notes = str(info.get("notes", "")).strip()
             text = f"发现新版本 v{ver}：{notes[:120]}"
             self._ui(self._show_banner, text)
-            self._ui(self.log, text)
+            # 横幅本身就是提示，不再往日志里重复刷同一句话
         except Exception:
             self._ui(self.var_online.set, "线上版本：获取失败（不影响下载）")
 
     def _show_banner(self, text: str) -> None:
         self.banner_var.set(text)
-        self.banner.pack(fill="x")
+        # 必须先于 main 重新 pack，否则会被排到窗口最底部而看不见
+        self.banner.pack(fill="x", before=self.main_frame)
+        self.banner.lift()
 
     def on_hide_banner(self) -> None:
         self.banner.pack_forget()

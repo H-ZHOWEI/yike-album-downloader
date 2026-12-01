@@ -1,9 +1,9 @@
 {
-  "version": "1.1.2",
+  "version": "1.1.3",
   "download_url": "dist/YikeAlbumDownloader.exe",
-  "notes": "修复扫码后日志刷屏，并用最新 Cookie 持续重建会话，提升登录确认成功率。",
-  "sha256": "5eb2b46fcd9993a8f6807cb5de58fe196ab3b0ed02630d8e136cf5322571dd78",
-  "size": 79002861,
+  "notes": "修复发现新版本时更新横幅被挤到窗口底部看不见、缺少立即更新按钮的问题。",
+  "sha256": "dccfb1758e358c42c4406e81f2c31482614fac9d56b5f517a3673b618e55129b",
+  "size": 79000700,
   "pub_date": "2026-12-01",
   "mandatory": false
 }
