@@ -199,6 +199,11 @@ def browser_login(status_cb: Optional[Callable[[str], None]] = None, timeout: in
         page.goto(HOME_URL, wait_until="domcontentloaded", timeout=60000)
         deadline = time.time() + timeout
         client: Optional[httpx.Client] = None
+        login_seen_at = 0.0
+        last_client_build = 0.0
+        last_wait_log = 0.0
+        CONFIRM_LIMIT = 90  # 检测到登录后最多确认 90 秒
+        RETRY_BUILD_INTERVAL = 3  # 每 3 秒用浏览器里的最新 Cookie 重建会话
         try:
             while time.time() < deadline:
                 cookies = context.cookies()
@@ -206,11 +211,28 @@ def browser_login(status_cb: Optional[Callable[[str], None]] = None, timeout: in
                     time.sleep(1)
                     continue
 
-                say("已检测到登录，正在确认登录状态（可能需要十几秒）……")
-                cookie_dict = {c["name"]: c["value"] for c in cookies if c.get("name")}
-                if client is None:
+                now = time.time()
+                if not login_seen_at:
+                    login_seen_at = now
+                    last_wait_log = now
+                    say("已检测到登录，正在确认登录状态（通常几秒，最多约 90 秒）……")
+                    cookie_dict = {c["name"]: c["value"] for c in cookies if c.get("name")}
                     client = make_client(cookie_dict)
                     warmup_session(client)
+                    last_client_build = now
+
+                # 百度会在登录后陆续写入多个 Cookie，定期用最新的重建客户端
+                if now - last_client_build >= RETRY_BUILD_INTERVAL:
+                    cookie_dict = {c["name"]: c["value"] for c in cookies if c.get("name")}
+                    try:
+                        if client is not None:
+                            client.close()
+                    except Exception:
+                        pass
+                    client = make_client(cookie_dict)
+                    warmup_session(client)
+                    last_client_build = now
+
                 data = list_request(client, num=1)
                 errno = int(data.get("errno", -1))
                 if errno == 0:
@@ -229,7 +251,12 @@ def browser_login(status_cb: Optional[Callable[[str], None]] = None, timeout: in
                     say("登录已确认，Cookie 已保存")
                     browser.close()
                     return [{"name": k, "value": v} for k, v in final.items()]
-                if time.time() + 2 > deadline:
+
+                now = time.time()
+                if now - last_wait_log >= 30:
+                    say("仍在确认登录，请在浏览器里确认已真正进入一刻相册首页……")
+                    last_wait_log = now
+                if now - login_seen_at >= CONFIRM_LIMIT or now + 2 > deadline:
                     break
                 time.sleep(1)
             browser.close()

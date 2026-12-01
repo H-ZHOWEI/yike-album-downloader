@@ -1,9 +1,9 @@
 {
-  "version": "1.1.1",
+  "version": "1.1.2",
   "download_url": "dist/YikeAlbumDownloader.exe",
-  "notes": "修复扫码登录后接口校验报 errno=-6：等待接口真正返回成功再保存 Cookie，兼容清单/下载接口两套参数，并补齐会话初始化。",
-  "sha256": "ee6f8be9ad83294e4b2c683c025da0edee7d01475423d1455c34329202047695",
-  "size": 79003085,
+  "notes": "修复扫码后日志刷屏，并用最新 Cookie 持续重建会话，提升登录确认成功率。",
+  "sha256": "5eb2b46fcd9993a8f6807cb5de58fe196ab3b0ed02630d8e136cf5322571dd78",
+  "size": 79002861,
   "pub_date": "2026-12-01",
   "mandatory": false
 }
