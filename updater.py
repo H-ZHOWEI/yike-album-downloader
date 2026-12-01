@@ -19,7 +19,7 @@ import httpx
 
 from core import APP_DIR, append_log, load_config, human_size
 
-LOCAL_VERSION = "1.1.4"
+LOCAL_VERSION = "1.1.5"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36"
 
 
@@ -113,33 +113,45 @@ def _download_urls(relative_or_url: str) -> list[str]:
     return [str(m).rstrip("/") + "/" + raw.lstrip("/") for m in cfg.get("mirrors", [])]
 
 
-def _fetch_range(url: str, start: int, end: int, dest: Path, stop_event: Optional[threading.Event],
-                 retries: int = 3) -> bool:
+def _fetch_range(urls: list[str], start: int, end: int, dest: Path,
+                 stop_event: Optional[threading.Event],
+                 progress_cb: Optional[Callable[[int], None]] = None,
+                 retries: int = 4) -> bool:
+    """下载一个分段到独立的 part 文件。重试时轮换镜像，带总时间预算。"""
+    seg_total = end - start + 1
+    if not urls:
+        return False
     for attempt in range(retries):
         if stop_event and stop_event.is_set():
             return False
+        url = urls[attempt % len(urls)]
         try:
-            with httpx.Client(timeout=httpx.Timeout(60, connect=10), headers={"User-Agent": UA},
+            deadline = time.time() + 180  # 单次尝试总预算，防止慢速流挂死
+            got = 0
+            with httpx.Client(timeout=httpx.Timeout(30, connect=10), headers={"User-Agent": UA},
                               follow_redirects=True) as client:
                 with client.stream("GET", url, headers={"Range": f"bytes={start}-{end}"}) as resp:
-                    if resp.status_code not in (200, 206):
-                        raise RuntimeError(f"HTTP {resp.status_code}")
-                    mode = "r+b"
-                    write_from = start
-                    if dest.exists() and dest.stat().st_size == end - start + 1 and resp.status_code == 206:
-                        return True
-                    if resp.status_code == 200:
-                        mode = "wb"
-                        write_from = 0
+                    if resp.status_code != 206:
+                        # 200 说明镜像忽略 Range，整段会写错；直接换下一个镜像
+                        raise RuntimeError(f"镜像不支持分段下载（HTTP {resp.status_code}）")
                     dest.parent.mkdir(parents=True, exist_ok=True)
-                    with dest.open(mode if dest.exists() else "wb") as f:
-                        f.seek(write_from)
+                    with dest.open("wb") as f:
                         for chunk in resp.iter_bytes(65536):
                             if stop_event and stop_event.is_set():
                                 return False
                             f.write(chunk)
-            return True
+                            got += len(chunk)
+                            if progress_cb:
+                                progress_cb(min(seg_total, got))
+                            if time.time() > deadline:
+                                raise TimeoutError("分段下载超时")
+            if got >= seg_total:
+                return True
         except Exception:
+            try:
+                dest.unlink(missing_ok=True)
+            except Exception:
+                pass
             time.sleep(1 + attempt)
     return False
 
@@ -199,25 +211,39 @@ def download_update(info: dict, progress_cb: Optional[Callable[[float, str], Non
         # 若分片大小已正确，视为已完成（配合校验）
         report(0.05, f"分 {parts} 段下载更新包（{human_size(total)}）……")
         completed = [False] * parts
+        seg_done = [0] * parts
+        report_lock = threading.Lock()
+        last_report = [0.0]
+
+        def seg_progress(i: int) -> Callable[[int], None]:
+            def cb(got: int) -> None:
+                seg_done[i] = got
+                with report_lock:
+                    now = time.time()
+                    if now - last_report[0] >= 0.5:
+                        last_report[0] = now
+                        total_got = sum(seg_done)
+                        report(0.05 + 0.85 * total_got / max(1, total),
+                               f"正在分段下载更新包…… {human_size(total_got)}/{human_size(total)}")
+            return cb
+
         with ThreadPoolExecutor(max_workers=parts) as pool:
             futures = {}
             for i, (s, e) in enumerate(ranges):
                 if done_sizes[i] == e - s + 1:
                     completed[i] = True
+                    seg_done[i] = e - s + 1
                     continue
-                u = urls[i % len(urls)] if urls else url
-                futures[pool.submit(_fetch_range, u, s, e, part_files[i], stop_event)] = i
-            finished = 0
+                futures[pool.submit(_fetch_range, urls, s, e, part_files[i], stop_event,
+                                    progress_cb=seg_progress(i))] = i
             for f in as_completed(futures):
                 i = futures[f]
                 try:
                     completed[i] = bool(f.result())
                 except Exception:
                     completed[i] = False
-                finished += 1
-                report(0.05 + 0.85 * finished / max(1, len(futures)), "正在分段下载更新包……")
         if not all(completed):
-            raise RuntimeError("更新包分段下载失败，请重试")
+            raise RuntimeError("更新包分段下载失败（网络不稳定），请点击“检查更新”重试")
         report(0.92, "正在合并更新包……")
         with final.open("wb") as out:
             for p in part_files:

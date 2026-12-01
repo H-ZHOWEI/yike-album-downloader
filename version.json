@@ -1,9 +1,9 @@
 {
-  "version": "1.1.4",
+  "version": "1.1.5",
   "download_url": "dist/YikeAlbumDownloader.exe",
-  "notes": "修复开始下载后容易卡死：统计定时器链堆积、日志同步写盘死锁。",
-  "sha256": "fca5ab3920851cbee13eee9f62cf11537a0ec7ee468bd16fab35d18ad674a542",
-  "size": 79003676,
+  "notes": "修复更新下载卡住不动：段文件写入偏移错误、进度不动、慢速流挂死、坏镜像不轮换。",
+  "sha256": "fd1f1c2a0b02cd5178ccd012d19dfddb7cb3a23217f2b66c6d00823c44b1e015",
+  "size": 79006177,
   "pub_date": "2026-12-01",
   "mandatory": false
 }
