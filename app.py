@@ -267,8 +267,10 @@ class App:
         core.append_log(msg)
 
     def _refresh_login_status(self) -> None:
-        ok = core.cookie_is_logged_in()
-        self.var_login.set("已登录（Cookie 已保存）" if ok else "未登录")
+        target = "pan" if self._is_netdisk() else "yike"
+        site = "网盘" if target == "pan" else "相册"
+        ok = core.cookie_is_logged_in(target)
+        self.var_login.set(f"已登录{site}（Cookie 已保存）" if ok else f"未登录{site}")
         self.lbl_login.configure(foreground="#0a7a32" if ok else "#a00")
 
     def _refresh_stats(self, schedule: bool = True) -> None:
@@ -321,35 +323,52 @@ class App:
 
     # ------------------------------------------------------------ actions --
 
+    def _is_netdisk(self) -> bool:
+        return getattr(self, "_source_current", "") == "百度网盘文件夹"
+
+    def _cookies_for_source(self) -> dict:
+        """按当前下载来源取对应站点的 Cookie（相册与网盘的 STOKEN 不互通）。"""
+        return core.load_cookie_dict("pan.baidu.com" if self._is_netdisk() else "photo.baidu.com")
+
     def on_login(self) -> None:
         if self.engine and self.engine._running:
             messagebox.showwarning("请先暂停", "下载进行中，请先停止再重新登录。")
             return
+        target = "pan" if self._is_netdisk() else "yike"
+        site = "百度网盘" if target == "pan" else "一刻相册"
 
         def work():
             try:
-                core.browser_login(lambda m: self._ui(self.log, m))
+                core.browser_login(lambda m: self._ui(self.log, m), target=target)
                 self._ui(self._refresh_login_status)
-                self._ui(self.log, "登录成功，Cookie 已保存。", "ok")
+                self._ui(self.log, f"{site}登录成功，Cookie 已保存。", "ok")
             except Exception as exc:
-                self._ui(self.log, f"登录失败：{exc}", "bad")
-                self._ui(messagebox.showerror, "登录失败", str(exc))
+                self._ui(self.log, f"{site}登录失败：{exc}", "bad")
+                self._ui(messagebox.showerror, f"{site}登录失败", str(exc))
 
         threading.Thread(target=work, daemon=True).start()
 
     def on_manual_cookie(self) -> None:
+        is_nd = self._is_netdisk()
         win = tk.Toplevel(self.root)
         win.title("手动粘贴 Cookie")
         win.geometry("720x420")
-        ttk.Label(win, text=("打开浏览器登录 photo.baidu.com → F12 → 网络/Network → 随便点一个请求 → "
-                             "请求标头里找到 Cookie，整行复制粘贴到下面。"), wraplength=680).pack(padx=12, pady=8)
+        if is_nd:
+            hint = ("打开浏览器登录 pan.baidu.com（百度网盘）→ F12 → 网络/Network → "
+                    "随便点一个请求 → 请求标头里找到 Cookie，整行复制粘贴到下面"
+                    "（必须含 BDUSS 和 STOKEN，两者缺一不可）。")
+        else:
+            hint = ("打开浏览器登录 photo.baidu.com（一刻相册）→ F12 → 网络/Network → 随便点一个请求 → "
+                    "请求标头里找到 Cookie，整行复制粘贴到下面。")
+        ttk.Label(win, text=hint, wraplength=680).pack(padx=12, pady=8)
         text = tk.Text(win, wrap="word")
         text.pack(fill="both", expand=True, padx=12)
 
         def save():
             try:
-                cookies = core.parse_manual_cookie(text.get("1.0", "end"))
-                core.save_cookies([{"name": k, "value": v} for k, v in cookies.items()])
+                cookies = core.parse_manual_cookie(text.get("1.0", "end"), target="pan" if is_nd else "yike")
+                host = "pan.baidu.com" if is_nd else "photo.baidu.com"
+                core.save_cookies([{"name": k, "value": v, "domain": host} for k, v in cookies.items()])
                 self._refresh_login_status()
                 self.log("Cookie 已保存。", "ok")
                 win.destroy()
@@ -389,14 +408,17 @@ class App:
         self.ent_netdisk_dir.configure(state=state)
         self.on_save_config()
         self._refresh_stats()
+        self._refresh_login_status()
         if not silent:
             self.log(f"已切换下载来源：{src}。" + ("填写网盘文件夹路径后点“获取完整清单”。" if is_netdisk else ""), "ok")
 
     def on_manifest(self) -> None:
         self.on_save_config()
-        cookies = core.load_cookie_dict()
+        cookies = self._cookies_for_source()
         if not cookies:
-            messagebox.showwarning("未登录", "请先扫码登录或手动粘贴 Cookie。")
+            site = "百度网盘" if self._is_netdisk() else "一刻相册"
+            messagebox.showwarning("未登录", f"还没有登录{site}。请先点“扫码登录”（会打开{site}页面），"
+                                          "或用“手动粘贴 Cookie”。")
             return
         if not self.cfg.get("download_dir"):
             messagebox.showwarning("未设置目录", "请先选择保存目录。")
@@ -501,8 +523,9 @@ class App:
         self.log(f"已标记 {n} 项为已备份，可以继续下一批。", "ok")
 
     def _check_ready(self) -> bool:
-        if not core.load_cookie_dict():
-            messagebox.showwarning("未登录", "请先登录。")
+        if not self._cookies_for_source():
+            site = "百度网盘" if self._is_netdisk() else "一刻相册"
+            messagebox.showwarning("未登录", f"还没有登录{site}，请先扫码登录或手动粘贴 Cookie。")
             return False
         try:
             Path(self.cfg["download_dir"]).mkdir(parents=True, exist_ok=True)
@@ -541,7 +564,7 @@ class App:
         self._launch_engine(info["batch_id"])
 
     def _launch_engine(self, batch_id: str) -> None:
-        cookies = core.load_cookie_dict()
+        cookies = self._cookies_for_source()
         source = "netdisk" if self._source_current == "百度网盘文件夹" else "yike"
         self.engine = DownloadEngine(cookies, self.db, self.cfg,
                                      log_cb=self._log_engine, stats_cb=self._stats_engine,

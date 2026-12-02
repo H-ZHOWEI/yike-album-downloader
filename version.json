@@ -1,9 +1,9 @@
 {
-  "version": "1.2.0",
+  "version": "1.2.1",
   "download_url": "dist/YikeAlbumDownloader.exe",
-  "notes": "新增百度网盘文件夹下载：递归列目录、保留目录结构、PCS 通道可下超大文件，复用分批/续传/校验框架。",
-  "sha256": "1627666fa10c8a09f37b528ea7260c00f9ecbbe969e929ecf00f290f3bfcae99",
-  "size": 79012481,
+  "notes": "修复百度网盘登录：扫码登录按来源打开相册/网盘对应站点，Cookie 按域名分开保存互不覆盖，网盘需 BDUSS+STOKEN。",
+  "sha256": "c51c12de1f64048dfdf43dc16934da46da7d3765527fa70750b36ba52136aef9",
+  "size": 79017103,
   "pub_date": "2026-12-01",
   "mandatory": false
 }

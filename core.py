@@ -29,6 +29,8 @@ APP_NAME = "YikeAlbumDownloader"
 APP_DIR = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))) / APP_NAME
 APP_DIR.mkdir(parents=True, exist_ok=True)
 COOKIE_FILE = APP_DIR / "cookies.json"
+PAN_HOME_URL = "https://pan.baidu.com/disk/main"
+PAN_REFERER = "https://pan.baidu.com/"
 CONFIG_FILE = APP_DIR / "config.json"
 DB_FILE = APP_DIR / "tasks.db"
 LOG_FILE = APP_DIR / "run.log"
@@ -109,11 +111,55 @@ def save_config(cfg: dict) -> None:
 # Cookie
 # ---------------------------------------------------------------------------
 
+def _cookie_records() -> list[dict]:
+    """读出已保存的 Cookie 记录（含域名）。兼容早期无域名的旧格式。"""
+    if not COOKIE_FILE.exists():
+        return []
+    try:
+        data = json.loads(COOKIE_FILE.read_text(encoding="utf-8"))
+        cookies = data.get("cookies", [])
+        if isinstance(cookies, dict):
+            return [{"name": str(k), "value": str(v)} for k, v in cookies.items()]
+        return [dict(c) for c in cookies if c.get("name")]
+    except Exception:
+        return []
+
+
+def _select_cookies(records: list[dict], host: str) -> dict:
+    """按目标站点挑出该发的 Cookie：父域通用，精确域覆盖。
+
+    一刻相册和百度网盘各有自己的 STOKEN，混用会互相覆盖，所以必须按域名分开取。
+    """
+    host = host.lower()
+    chosen: dict[str, str] = {}
+    ordered = sorted(
+        records,
+        key=lambda r: 1 if (r.get("domain") or "").lstrip(".").lower() == host else 0,
+    )
+    for rec in ordered:
+        dom = (rec.get("domain") or "").lstrip(".").lower()
+        if dom and not (host == dom or host.endswith("." + dom)):
+            continue
+        chosen[str(rec["name"])] = str(rec.get("value", ""))
+    return chosen
+
+
 def save_cookies(cookies: list[dict], bdstoken: str = "") -> None:
+    """按 (名称, 域名) 合并保存，登录相册不会覆盖网盘的 Cookie，反之亦然。"""
+    merged: dict[tuple[str, str], dict] = {}
+    for rec in _cookie_records():
+        merged[(str(rec.get("name", "")), str(rec.get("domain") or ""))] = rec
+    for c in cookies:
+        if not c.get("name"):
+            continue
+        rec = {"name": str(c["name"]), "value": str(c.get("value", ""))}
+        if c.get("domain"):
+            rec["domain"] = str(c["domain"])
+        merged[(rec["name"], rec.get("domain", ""))] = rec
     data = {
         "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "bdstoken": bdstoken,
-        "cookies": cookies,
+        "cookies": list(merged.values()),
     }
     COOKIE_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     try:
@@ -122,29 +168,26 @@ def save_cookies(cookies: list[dict], bdstoken: str = "") -> None:
         pass
 
 
-def load_cookie_dict() -> dict:
-    if not COOKIE_FILE.exists():
-        return {}
-    try:
-        data = json.loads(COOKIE_FILE.read_text(encoding="utf-8"))
-        cookies = data.get("cookies", [])
-        if isinstance(cookies, dict):
-            return {str(k): str(v) for k, v in cookies.items()}
-        return {c["name"]: c["value"] for c in cookies if c.get("name")}
-    except Exception:
-        return {}
+def load_cookie_dict(host: str = "photo.baidu.com") -> dict:
+    """取指定站点该用的 Cookie（默认一刻相册）。网盘用 "pan.baidu.com"。"""
+    return _select_cookies(_cookie_records(), host)
 
 
 def clear_cookies() -> None:
     COOKIE_FILE.unlink(missing_ok=True)
 
 
-def cookie_is_logged_in() -> bool:
-    c = load_cookie_dict()
-    return any("BDUSS" in k for k in c)
+def cookie_is_logged_in(target: str = "yike") -> bool:
+    """本地快速判断（不发网络请求）：网盘额外要求有 STOKEN。"""
+    c = load_cookie_dict("pan.baidu.com" if target == "pan" else "photo.baidu.com")
+    if not any("BDUSS" in k for k in c):
+        return False
+    if target == "pan" and not any("STOKEN" in k for k in c):
+        return False
+    return True
 
 
-def parse_manual_cookie(text: str) -> dict:
+def parse_manual_cookie(text: str, target: str = "yike") -> dict:
     """支持浏览器复制的 Cookie 头，或 DevTools 导出的 JSON 数组。"""
     text = (text or "").strip()
     if not text:
@@ -152,26 +195,42 @@ def parse_manual_cookie(text: str) -> dict:
     if text.startswith("["):
         try:
             arr = json.loads(text)
-            return {c["name"]: c["value"] for c in arr if c.get("name")}
+            result = {c["name"]: c["value"] for c in arr if c.get("name")}
         except Exception as exc:
             raise YikeError("Cookie JSON 解析失败，请检查复制是否完整") from exc
-    result: dict[str, str] = {}
-    for part in text.split(";"):
-        if "=" not in part:
-            continue
-        k, v = part.split("=", 1)
-        result[k.strip()] = v.strip()
+    else:
+        result: dict[str, str] = {}
+        for part in text.split(";"):
+            if "=" not in part:
+                continue
+            k, v = part.split("=", 1)
+            result[k.strip()] = v.strip()
     if not any("BDUSS" in k for k in result):
-        raise YikeError("没有在 Cookie 中找到 BDUSS，请确认登录了一刻相册网页版")
+        site = "百度网盘（pan.baidu.com）" if target == "pan" else "一刻相册（photo.baidu.com）"
+        raise YikeError(f"没有在 Cookie 中找到 BDUSS，请确认复制的是已登录的{site}页面里的 Cookie")
+    if target == "pan" and not any("STOKEN" in k for k in result):
+        raise YikeError("百度网盘的 Cookie 必须包含 STOKEN（网盘专用令牌），"
+                        "请确认是从 pan.baidu.com 登录后的请求里复制的完整 Cookie")
     return result
 
 
-def browser_login(status_cb: Optional[Callable[[str], None]] = None, timeout: int = 300) -> list[dict]:
-    """打开本机 Chrome/Edge 扫码登录，等接口真正返回 errno=0 再保存。必须工作线程调用。"""
+def browser_login(status_cb: Optional[Callable[[str], None]] = None, timeout: int = 300,
+                  target: str = "yike") -> list[dict]:
+    """打开本机 Chrome/Edge 扫码登录，等接口真正返回成功再保存。必须工作线程调用。
+
+    target="yike" 打开一刻相册并校验相册接口；
+    target="pan"  打开百度网盘（pan.baidu.com）并校验网盘目录接口。
+    两个站点各有独立 STOKEN，必须分别登录，Cookie 按域名合并保存。
+    """
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
         raise YikeError("缺少 playwright 依赖，请先安装：pip install playwright") from exc
+
+    is_pan = target == "pan"
+    site = "百度网盘" if is_pan else "一刻相册"
+    home = PAN_HOME_URL if is_pan else HOME_URL
+    host = "pan.baidu.com" if is_pan else "photo.baidu.com"
 
     def say(msg: str) -> None:
         if status_cb:
@@ -187,7 +246,25 @@ def browser_login(status_cb: Optional[Callable[[str], None]] = None, timeout: in
     if executable is None:
         raise YikeError("未找到 Chrome 或 Edge 浏览器，请安装后重试，或使用手动粘贴 Cookie")
 
-    say("正在打开浏览器，请在页面中扫码登录……")
+    def build_client(raw_cookies: list[dict]) -> httpx.Client:
+        cookie_dict = _select_cookies(raw_cookies, host)
+        if is_pan:
+            return make_client(cookie_dict, referer=PAN_REFERER)
+        return make_client(cookie_dict)
+
+    def verify(cli: httpx.Client) -> bool:
+        if is_pan:
+            try:
+                netdisk_list_page(cli, "/", 1, num=1)
+                return True
+            except Exception:
+                return False
+        try:
+            return int(list_request(cli, num=1).get("errno", -1)) == 0
+        except Exception:
+            return False
+
+    say(f"正在打开浏览器，请在页面中扫码登录{site}……")
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
             executable_path=executable,
@@ -196,7 +273,7 @@ def browser_login(status_cb: Optional[Callable[[str], None]] = None, timeout: in
         )
         context = browser.new_context(viewport={"width": 1280, "height": 800})
         page = context.new_page()
-        page.goto(HOME_URL, wait_until="domcontentloaded", timeout=60000)
+        page.goto(home, wait_until="domcontentloaded", timeout=60000)
         deadline = time.time() + timeout
         client: Optional[httpx.Client] = None
         login_seen_at = 0.0
@@ -207,7 +284,10 @@ def browser_login(status_cb: Optional[Callable[[str], None]] = None, timeout: in
         try:
             while time.time() < deadline:
                 cookies = context.cookies()
-                if not any("BDUSS" in c.get("name", "") for c in cookies):
+                names = {c.get("name", "") for c in cookies}
+                # 网盘必须同时有 BDUSS 和 pan 域下的 STOKEN，否则接口一定失败
+                ready = "BDUSS" in names and (not is_pan or "STOKEN" in names)
+                if not ready:
                     time.sleep(1)
                     continue
 
@@ -215,51 +295,63 @@ def browser_login(status_cb: Optional[Callable[[str], None]] = None, timeout: in
                 if not login_seen_at:
                     login_seen_at = now
                     last_wait_log = now
-                    say("已检测到登录，正在确认登录状态（通常几秒，最多约 90 秒）……")
-                    cookie_dict = {c["name"]: c["value"] for c in cookies if c.get("name")}
-                    client = make_client(cookie_dict)
-                    warmup_session(client)
-                    last_client_build = now
-
-                # 百度会在登录后陆续写入多个 Cookie，定期用最新的重建客户端
-                if now - last_client_build >= RETRY_BUILD_INTERVAL:
-                    cookie_dict = {c["name"]: c["value"] for c in cookies if c.get("name")}
+                    say(f"已检测到{site}登录，正在确认登录状态（通常几秒，最多约 90 秒）……")
                     try:
                         if client is not None:
                             client.close()
                     except Exception:
                         pass
-                    client = make_client(cookie_dict)
-                    warmup_session(client)
+                    client = build_client(cookies)
+                    if not is_pan:
+                        warmup_session(client)
                     last_client_build = now
 
-                data = list_request(client, num=1)
-                errno = int(data.get("errno", -1))
-                if errno == 0:
-                    # 用 client 里的 Cookie 覆盖，warmup 可能补写了新 Cookie
-                    final = {c["name"]: c["value"] for c in cookies if c.get("name")}
+                # 百度会在登录后陆续写入多个 Cookie，定期用最新的重建客户端
+                if now - last_client_build >= RETRY_BUILD_INTERVAL:
                     try:
-                        for c in client.cookies.jar:
-                            final[c.name] = c.value
+                        if client is not None:
+                            client.close()
                     except Exception:
                         pass
+                    client = build_client(cookies)
+                    if not is_pan:
+                        warmup_session(client)
+                    last_client_build = now
+
+                if client is not None and verify(client):
+                    # 浏览器里的完整 Cookie（含域名）+ 会话中补写的 Cookie，一起按域合并保存
+                    records = [c for c in cookies if c.get("name")]
+                    try:
+                        for c in client.cookies.jar:
+                            records.append({"name": c.name, "value": c.value, "domain": host})
+                    except Exception:
+                        pass
+                    final = _select_cookies(records, host)
                     bdstoken = getattr(client, "_yike_bdstoken", "")
-                    save_cookies(
-                        [{"name": k, "value": v} for k, v in final.items()],
-                        bdstoken=bdstoken,
-                    )
-                    say("登录已确认，Cookie 已保存")
+                    save_cookies(records, bdstoken=bdstoken)
+                    say(f"{site}登录已确认，Cookie 已保存")
                     browser.close()
                     return [{"name": k, "value": v} for k, v in final.items()]
 
                 now = time.time()
                 if now - last_wait_log >= 30:
-                    say("仍在确认登录，请在浏览器里确认已真正进入一刻相册首页……")
+                    if is_pan:
+                        say("仍在确认网盘登录，请在浏览器里确认已进入百度网盘首页（网盘页），"
+                            "而不是停在一刻相册……")
+                    else:
+                        say("仍在确认登录，请在浏览器里确认已真正进入一刻相册首页……")
                     last_wait_log = now
                 if now - login_seen_at >= CONFIRM_LIMIT or now + 2 > deadline:
                     break
                 time.sleep(1)
             browser.close()
+            if is_pan:
+                raise YikeError(
+                    "扫码后网盘接口一直返回登录失效。\n"
+                    "请在浏览器里确认已进入百度网盘首页（pan.baidu.com/disk/main）并完成登录；\n"
+                    "再不行就用“手动粘贴 Cookie”：在 pan.baidu.com 登录后按 F12，\n"
+                    "Network 里复制任意请求的完整 Cookie（必须含 BDUSS、STOKEN）。"
+                )
             raise YikeError(
                 "扫码后接口一直返回登录失效（errno=-6）。\n"
                 "请在浏览器里确认已真正进入一刻相册首页，然后用“手动粘贴 Cookie”重新导入；\n"
@@ -344,11 +436,15 @@ def warmup_session(client: httpx.Client) -> str:
     return token
 
 
-def check_login(cookies: dict) -> bool:
+def check_login(cookies: dict, target: str = "yike") -> bool:
     if not cookies or not any("BDUSS" in k for k in cookies):
         return False
     client: Optional[httpx.Client] = None
     try:
+        if target == "pan":
+            client = make_client(cookies, referer=PAN_REFERER)
+            netdisk_list_page(client, "/", 1, num=1)
+            return True
         client = make_client(cookies)
         warmup_session(client)
         return int(list_request(client, num=1).get("errno", -1)) == 0
@@ -498,12 +594,17 @@ def netdisk_list_recursive(
     """
     if not cookies:
         raise LoginRequired("请先扫码登录")
-    client = make_client(cookies)
+    client = make_client(cookies, referer=PAN_REFERER)
     files: list[dict] = []
     seen: set[str] = set()
+    visited_dirs: set[str] = set()
     page_counter = [0]
 
     def walk(d: str) -> None:
+        # 防御：目录自身或异常数据造成的循环引用，避免无限递归
+        if not d or d in visited_dirs:
+            return
+        visited_dirs.add(d)
         page = 1
         while True:
             if stop_event is not None and stop_event.is_set():
