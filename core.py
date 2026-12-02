@@ -1168,6 +1168,7 @@ class EngineStats:
     failed: int = 0
     bytes_done: int = 0
     active: int = 0
+    written: int = 0  # 本次运行实时写入的字节数（用于界面速度显示）
 
 
 class AdaptiveLimiter:
@@ -1517,7 +1518,7 @@ class DownloadEngine:
                 f.write(chunk)
                 written += len(chunk)
                 with self.lock:
-                    self.stats.bytes_done += len(chunk)
+                    self.stats.written += len(chunk)
                 now = time.time()
                 if now - last_persist > 3:
                     self.db.update_progress(fsid, written)

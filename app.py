@@ -49,7 +49,7 @@ class App:
         self.update_stop = threading.Event()
         self.skipped_version: str | None = None
         self.current_batch_id: str = ""
-        self._last_done = 0
+        self._last_written = 0
         self._last_time = 0.0
         self._speed = 0.0
         self._stats_loop_started = False
@@ -298,23 +298,29 @@ class App:
             # 没在下载时速度直接归零，避免平滑残留的极小速度算出天文数字
             self._speed = 0.0
             self._last_time = 0.0
-            self._last_done = done_bytes
+            self._last_written = 0
         elif self._last_time and now - self._last_time >= 0.5:
-            instant = max(0.0, (done_bytes - self._last_done) / (now - self._last_time))
+            # 速度用引擎实时写入的字节流计算；数据库的 done_size 只有文件
+            # 全部下完才更新，用它算速度会长时间显示 0
+            written = self.engine.stats.written
+            instant = max(0.0, (written - self._last_written) / (now - self._last_time))
             # 指数平滑，避免速度跳动
             self._speed = self._speed * 0.6 + instant * 0.4
             self._last_time = now
-            self._last_done = done_bytes
+            self._last_written = written
         elif not self._last_time:
             self._last_time = now
-            self._last_done = done_bytes
+            self._last_written = self.engine.stats.written if self.engine else 0
         remain = max(0, s["total_size"] - done_bytes)
         # 只有真实速度超过 1KB/s 才估算剩余时间（时长按 天/小时/分 秒 显示，不再误用容量单位）
         if self._speed >= 1024 and remain > 0:
             eta = f"，预计剩余 {human_time(remain / self._speed)}"
         else:
             eta = ""
-        self.var_speed.set(f"速度：{human_size(int(self._speed))}/s{eta}")
+        lanes = ""
+        if running and getattr(self.engine, "_limiter", None):
+            lanes = f"（{self.engine._limiter.limit} 路）"
+        self.var_speed.set(f"速度：{human_size(int(self._speed))}/s{lanes}{eta}")
         # 单一循环：只有一个 after 在跑，避免多个下载线程各自投递造成定时器链爆炸
         if schedule and not self._stats_loop_started:
             self._stats_loop_started = True
@@ -669,8 +675,10 @@ class App:
                                      batch_id=batch_id, source=source)
         self.engine.start()
         if source == "netdisk":
-            self.log("网盘下载建议并发 4 线程以内，太高容易触发百度风控导致下载失败。", "ok")
-        self.engine.start()
+            lim = getattr(self.engine, "_limiter", None)
+            start_lanes = lim.limit if lim else 2
+            self.log(f"网盘已启用并发保护：从 {start_lanes} 路起步，"
+                     "连接被百度掐断时自动减少路数，稳定后逐步提速。", "ok")
         self.btn_start.configure(state="disabled")
         self.btn_manifest.configure(state="disabled")
         self.btn_start_batch.configure(state="disabled")
