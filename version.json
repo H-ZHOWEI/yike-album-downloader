@@ -1,9 +1,9 @@
 {
-  "version": "1.2.8",
+  "version": "1.2.9",
   "download_url": "dist/YikeAlbumDownloader.exe",
-  "notes": "下载完成自动把文件时间回写成拍摄时间（EXIF 优先）；校验本地文件可批量修正老文件的时间。",
-  "sha256": "f70c0de83e0255901174c223d5fecb73fd3cf532ae05e26cae9da3237b587f6f",
-  "size": 79031273,
+  "notes": "更新下载提速：8 段并发 + 镜像竞速（新增 ghfast.top 等加速镜像）+ 实时速度显示。",
+  "sha256": "63973a5fc05545aa0657d2adc571712726527a9e9f99d177b730fd2865158355",
+  "size": 79032732,
   "pub_date": "2026-12-02",
   "mandatory": false
 }

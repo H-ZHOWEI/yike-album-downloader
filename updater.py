@@ -19,8 +19,28 @@ import httpx
 
 from core import APP_DIR, append_log, load_config, human_size
 
-LOCAL_VERSION = "1.2.8"
+LOCAL_VERSION = "1.2.9"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36"
+
+# 额外加速镜像：与旧配置里保存的镜像合并使用（不改写用户配置文件）。
+# GitHub raw 直连和常见代理在国内速度差异很大，多几个候选能明显提速。
+_EXTRA_MIRRORS = [
+    "https://ghfast.top/https://raw.githubusercontent.com/H-ZHOWEI/yike-album-downloader/main/",
+    "https://gh.api.99988866.xyz/https://raw.githubusercontent.com/H-ZHOWEI/yike-album-downloader/main/",
+]
+
+
+def _merged_mirrors() -> list[str]:
+    """配置里保存的镜像 + 内置加速镜像，按顺序去重。"""
+    cfg = load_config()
+    saved = [str(m).strip().rstrip("/") for m in cfg.get("mirrors", []) if str(m).strip()]
+    seen, result = set(), []
+    for m in saved + _EXTRA_MIRRORS:
+        m = m.rstrip("/")
+        if m and m not in seen:
+            seen.add(m)
+            result.append(m)
+    return result
 
 
 def parse_version(text: str) -> tuple[int, ...]:
@@ -45,7 +65,7 @@ def _manifest_urls() -> list[str]:
     if not base:
         return []
     urls = []
-    for m in cfg.get("mirrors", []):
+    for m in _merged_mirrors():
         urls.append(str(m).rstrip("/") + "/version.json")
     if base not in urls:
         urls.insert(0, base)
@@ -105,12 +125,12 @@ def check_update(stop_event: Optional[threading.Event] = None) -> Optional[dict]
 
 
 def _download_urls(relative_or_url: str) -> list[str]:
-    cfg = load_config()
     raw = str(relative_or_url or "").strip()
+    mirrors = _merged_mirrors()
     if raw.startswith("http://") or raw.startswith("https://"):
         name = raw.rsplit("/", 1)[-1]
-        return [str(m).rstrip("/") + "/" + name for m in cfg.get("mirrors", [])] + [raw]
-    return [str(m).rstrip("/") + "/" + raw.lstrip("/") for m in cfg.get("mirrors", [])]
+        return [m + "/" + name for m in mirrors] + [raw]
+    return [m + "/" + raw.lstrip("/") for m in mirrors]
 
 
 def _fetch_range(urls: list[str], start: int, end: int, dest: Path,
@@ -126,7 +146,7 @@ def _fetch_range(urls: list[str], start: int, end: int, dest: Path,
             return False
         url = urls[attempt % len(urls)]
         try:
-            deadline = time.time() + 180  # 单次尝试总预算，防止慢速流挂死
+            deadline = time.time() + 300  # 单次尝试总预算，防止慢速流挂死
             got = 0
             with httpx.Client(timeout=httpx.Timeout(30, connect=10), headers={"User-Agent": UA},
                               follow_redirects=True) as client:
@@ -177,20 +197,37 @@ def download_update(info: dict, progress_cb: Optional[Callable[[float, str], Non
     report(0.01, "正在探测更新服务器……")
     total = expected_size
     support_range = False
-    for u in urls[:3]:
+
+    def _probe(u: str):
+        """返回 (响应秒数, url, 文件大小, 是否支持分段)；失败返回 None。"""
+        t0 = time.time()
         try:
-            with httpx.Client(timeout=httpx.Timeout(15, connect=8), headers={"User-Agent": UA},
+            with httpx.Client(timeout=httpx.Timeout(12, connect=6), headers={"User-Agent": UA},
                               follow_redirects=True) as client:
                 r = client.get(u, headers={"Range": "bytes=0-0"})
                 cr = r.headers.get("content-range", "")
                 if r.status_code == 206 and "/" in cr:
-                    total = int(cr.split("/")[-1])
-                    support_range = True
-                    break
-                if r.status_code in (200, 206) and not total:
-                    total = int(r.headers.get("content-length", 0))
+                    return (time.time() - t0, u, int(cr.split("/")[-1]), True)
+                if r.status_code == 200:
+                    return (time.time() - t0, u, int(r.headers.get("content-length", 0)), False)
         except Exception:
-            continue
+            return None
+        return None
+
+    # 全部镜像并发竞速：谁响应快谁排前面，避免在坏镜像上干等十几秒
+    results = []
+    with ThreadPoolExecutor(max_workers=max(1, len(urls))) as pool:
+        for res in pool.map(_probe, urls):
+            if res:
+                results.append(res)
+    results.sort(key=lambda x: x[0])
+    if results:
+        good = [r for r in results if r[3]]
+        pick = good if good else results
+        support_range = bool(good)
+        total = next((r[2] for r in pick if r[2]), 0)
+        fast_first = [r[1] for r in results]  # 可用的排前面，其余镜像垫后
+        urls = fast_first + [u for u in urls if u not in fast_first]
     if not total:
         raise RuntimeError("无法获取更新文件大小，请稍后重试")
 
@@ -199,7 +236,7 @@ def download_update(info: dict, progress_cb: Optional[Callable[[float, str], Non
         return final
 
     if support_range and total > 2 * 1024 * 1024:
-        parts = 4
+        parts = 8
         chunk = total // parts
         ranges = []
         for i in range(parts):
@@ -209,11 +246,12 @@ def download_update(info: dict, progress_cb: Optional[Callable[[float, str], Non
         part_files = [folder / f"{name}.part{i}" for i in range(parts)]
         done_sizes = [p.stat().st_size if p.exists() else 0 for p in part_files]
         # 若分片大小已正确，视为已完成（配合校验）
-        report(0.05, f"分 {parts} 段下载更新包（{human_size(total)}）……")
+        report(0.05, f"分 {parts} 段并发下载更新包（{human_size(total)}）……")
         completed = [False] * parts
         seg_done = [0] * parts
         report_lock = threading.Lock()
         last_report = [0.0]
+        speed_state = {"t": 0.0, "got": 0, "speed": 0.0}
 
         def seg_progress(i: int) -> Callable[[int], None]:
             def cb(got: int) -> None:
@@ -223,8 +261,19 @@ def download_update(info: dict, progress_cb: Optional[Callable[[float, str], Non
                     if now - last_report[0] >= 0.5:
                         last_report[0] = now
                         total_got = sum(seg_done)
+                        if speed_state["t"]:
+                            dt = now - speed_state["t"]
+                            if dt > 0:
+                                instant = (total_got - speed_state["got"]) / dt
+                                speed_state["speed"] = (
+                                    speed_state["speed"] * 0.5 + instant * 0.5
+                                    if speed_state["speed"] else instant)
+                        speed_state["t"], speed_state["got"] = now, total_got
+                        speed_text = ""
+                        if speed_state["speed"] > 1:
+                            speed_text = f"，约 {human_size(int(speed_state['speed']))}/s"
                         report(0.05 + 0.85 * total_got / max(1, total),
-                               f"正在分段下载更新包…… {human_size(total_got)}/{human_size(total)}")
+                               f"正在分段下载更新包…… {human_size(total_got)}/{human_size(total)}{speed_text}")
             return cb
 
         with ThreadPoolExecutor(max_workers=parts) as pool:
