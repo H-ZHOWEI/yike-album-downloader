@@ -1,9 +1,9 @@
 {
-  "version": "1.2.7",
+  "version": "1.2.8",
   "download_url": "dist/YikeAlbumDownloader.exe",
-  "notes": "修复速度一直显示 0 B/s：改为实时字节流统计；速度旁显示当前并发路数。",
-  "sha256": "28b29088d92e62e45e4abb04780374fdbd33308e997d930ea6fa42cf63573fc1",
-  "size": 79027601,
+  "notes": "下载完成自动把文件时间回写成拍摄时间（EXIF 优先）；校验本地文件可批量修正老文件的时间。",
+  "sha256": "f70c0de83e0255901174c223d5fecb73fd3cf532ae05e26cae9da3237b587f6f",
+  "size": 79031273,
   "pub_date": "2026-12-02",
   "mandatory": false
 }

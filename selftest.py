@@ -233,6 +233,26 @@ def test_transient_errors():
     print("[OK] 临时网络错误分类")
 
 
+def test_file_dates(tmp):
+    """下载后把文件时间回写成拍摄时间（EXIF 优先，云端时间兜底）。"""
+    p = tmp / "IMG_TEST.JPG"
+    p.write_bytes(b"\xff\xd8\xff\xe1" + b"Exif\x00\x00" + b"x" * 32 +
+                  b"2024:05:01 08:30:00" + b"\x00" * 64)
+    item = {"shoot_time": 1700000000}
+    ts = core.read_exif_datetime(p)
+    assert ts > 0, "EXIF 时间解析失败"
+    applied = core.apply_local_dates(p, item)
+    assert applied == ts
+    assert abs(p.stat().st_mtime - ts) < 2
+    # 没有 EXIF 的文件回落到云端记录时间
+    p2 = tmp / "IMG_NOEXIF.JPG"
+    p2.write_bytes(b"\xff\xd8" + b"\x00" * 100)
+    applied2 = core.apply_local_dates(p2, item)
+    assert applied2 == 1700000000
+    assert abs(p2.stat().st_mtime - 1700000000) < 2
+    print("[OK] 文件拍摄时间回写")
+
+
 def test_adaptive_limiter():
     """百度掐断并发连接时的自动降路数与恢复。"""
     lim = core.AdaptiveLimiter(8)
@@ -262,6 +282,7 @@ def main():
         test_download_and_resume(tmp)
         test_vip_error(tmp)
         test_transient_errors()
+        test_file_dates(tmp)
         test_adaptive_limiter()
         print("全部自测通过")
     finally:

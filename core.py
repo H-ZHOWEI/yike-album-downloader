@@ -1162,6 +1162,93 @@ def md5_of_file(path: Path, chunk: int = 4 * 1024 * 1024) -> str:
     return h.hexdigest()
 
 
+# -----------------------------------------------------------------------
+# 文件拍摄时间回写：下载是二进制复制，EXIF 本身在文件里，但文件的
+# 创建/修改时间是下载时刻。资源管理器和不少软件按文件时间排序展示，
+# 所以下载完成后把文件时间改成真实拍摄时间。
+# 优先级：文件内部 EXIF 拍摄时间 > 云端记录时间（相册拍摄时间/网盘修改时间）
+# -----------------------------------------------------------------------
+
+_EXIF_DATE_RE = re.compile(
+    rb"(20\d{2})[:.\-](\d{2})[:.\-](\d{2})[ T](\d{2}):(\d{2}):(\d{2})")
+
+
+def read_exif_datetime(path: Path, scan_bytes: int = 4 * 1024 * 1024) -> int:
+    """从文件头部（JPEG EXIF / CR3 等把拍摄时间存成 ASCII 的格式）解析拍摄时间。
+
+    返回 Unix 时间戳；解析不到返回 0。
+    """
+    try:
+        with open(path, "rb") as f:
+            head = f.read(scan_bytes)
+    except Exception:
+        return 0
+    m = _EXIF_DATE_RE.search(head)
+    if not m:
+        return 0
+    try:
+        dt = datetime.strptime(
+            f"{m.group(1).decode()}:{m.group(2).decode()}:{m.group(3).decode()} "
+            f"{m.group(4).decode()}:{m.group(5).decode()}:{m.group(6).decode()}",
+            "%Y:%m:%d %H:%M:%S")
+        ts = int(dt.timestamp())
+        # 明显不合理的时间（早于 2000 年或晚于明天）不采用
+        if 946684800 <= ts <= time.time() + 86400:
+            return ts
+    except Exception:
+        pass
+    return 0
+
+
+def _win_set_create_time(path: Path, ts: int) -> None:
+    """Windows 下把文件创建时间也改成拍摄时间（用 ctypes，不引入第三方依赖）。"""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.restype = wintypes.HANDLE
+        k32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        k32.SetFileTime.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME), ctypes.POINTER(wintypes.FILETIME)]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = k32.CreateFileW(str(path), 0x40000000, 1, None, 3, 0x80, None)
+        if not handle or handle == wintypes.HANDLE(-1).value:
+            return
+        total = (int(ts) + 11644473600) * 10_000_000
+        ft = wintypes.FILETIME(total & 0xFFFFFFFF, (total >> 32) & 0xFFFFFFFF)
+        k32.SetFileTime(handle, ctypes.byref(ft), None, None)
+        k32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def apply_local_dates(dest: Path, item: dict, log_cb=None, rel: str = "") -> int:
+    """把本地文件的时间改成拍摄时间。返回生效的时间戳，0 表示没有可用时间。"""
+    ts = 0
+    if dest.exists():
+        ts = read_exif_datetime(dest)
+    if not ts:
+        try:
+            ts = int(item.get("shoot_time") or 0)
+        except Exception:
+            ts = 0
+    if ts <= 0:
+        return 0
+    try:
+        os.utime(dest, (ts, ts))
+        _win_set_create_time(dest, ts)
+        if log_cb:
+            log_cb(f"[时间] {rel or dest.name} → {datetime.fromtimestamp(ts):%Y-%m-%d %H:%M:%S}")
+        return ts
+    except Exception:
+        return 0
+
+
 @dataclass
 class EngineStats:
     done: int = 0
@@ -1370,6 +1457,7 @@ class DownloadEngine:
 
         if dest.exists() and expected and dest.stat().st_size == expected:
             self.db.mark_done(fsid, rel, expected)
+            apply_local_dates(dest, item)
             self.log(f"[跳过] {rel}（本地已存在且大小一致）")
             return True
         if dest.exists() and dest.stat().st_size >= expected and expected > 0:
@@ -1448,6 +1536,7 @@ class DownloadEngine:
                     if actual_md5.lower() != str(item["md5"]).lower():
                         raise SizeMismatch("MD5 校验失败")
                 self.db.mark_done(fsid, rel, actual)
+                apply_local_dates(dest, item)
                 with self.lock:
                     self.stats.bytes_done += actual
                 if self._limiter:
@@ -1550,9 +1639,9 @@ class DownloadEngine:
 
 
 def verify_local_files(db: Database, cfg: dict, log_cb: Optional[Callable[[str], None]] = None) -> dict:
-    """检查本地已下载文件，结果写回任务库。"""
+    """检查本地已下载文件，结果写回任务库；同时把文件时间修正为拍摄时间。"""
     target = Path(cfg["download_dir"])
-    result = {"ok": 0, "missing": 0, "size_bad": 0, "md5_bad": 0}
+    result = {"ok": 0, "missing": 0, "size_bad": 0, "md5_bad": 0, "time_fixed": 0}
     for item in db.all_items():
         if item["status"] != "done":
             continue
@@ -1578,8 +1667,18 @@ def verify_local_files(db: Database, cfg: dict, log_cb: Optional[Callable[[str],
                 log_cb(f"[MD5不符] {rel}")
             continue
         result["ok"] += 1
+        # 文件时间与拍摄时间差超过 10 分钟才修正，避免反复无意义写盘
+        try:
+            mtime = int(p.stat().st_mtime)
+        except Exception:
+            mtime = 0
+        fixed = apply_local_dates(p, item, log_cb=log_cb, rel=rel)
+        if fixed and abs(mtime - fixed) > 600:
+            result["time_fixed"] += 1
     if log_cb:
-        log_cb(f"校验完成：正常 {result['ok']}，缺失 {result['missing']}，大小不符 {result['size_bad']}，MD5 不符 {result['md5_bad']}")
+        log_cb(f"校验完成：正常 {result['ok']}，缺失 {result['missing']}，"
+               f"大小不符 {result['size_bad']}，MD5 不符 {result['md5_bad']}，"
+               f"修正文件时间 {result['time_fixed']}")
     return result
 
 
