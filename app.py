@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import traceback
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -343,8 +344,12 @@ class App:
                 self._ui(self._refresh_login_status)
                 self._ui(self.log, f"{site}登录成功，Cookie 已保存。", "ok")
             except Exception as exc:
+                detail = traceback.format_exc()
+                core.append_log(f"{site}登录失败：{exc}\n{detail}")
+                core.flush_log_buffer()
                 self._ui(self.log, f"{site}登录失败：{exc}", "bad")
-                self._ui(messagebox.showerror, f"{site}登录失败", str(exc))
+                self._ui(messagebox.showerror, f"{site}登录失败",
+                         f"{exc}\n\n详细信息已写入日志：\n{core.LOG_FILE}")
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -771,9 +776,21 @@ class App:
         self.root.destroy()
 
 
+def _log_uncaught(exc_type, exc, tb) -> None:
+    """把任何未捕获异常的完整堆栈写进 run.log，方便定位（界面上看不到控制台）。"""
+    try:
+        core.append_log("未捕获异常：\n" + "".join(traceback.format_exception(exc_type, exc, tb)))
+        core.flush_log_buffer()
+    except Exception:
+        pass
+
+
 def main() -> None:
     updater.cleanup_stale_mei()
+    sys.excepthook = _log_uncaught
+    threading.excepthook = lambda a: _log_uncaught(a.exc_type, a.exc_value, a.exc_traceback)
     root = tk.Tk()
+    root.report_callback_exception = _log_uncaught
     app = App(root)
     root.mainloop()
 

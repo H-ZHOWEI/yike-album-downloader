@@ -28,6 +28,15 @@ HOME_URL = "https://photo.baidu.com/photo/web/home"
 APP_NAME = "YikeAlbumDownloader"
 APP_DIR = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming"))) / APP_NAME
 APP_DIR.mkdir(parents=True, exist_ok=True)
+try:
+    os.getcwd()
+except OSError:
+    # 启动目录被删除或不可用时（例如从临时目录/已删除的压缩包目录运行），
+    # Python 内部很多调用会抛出 [Errno 2] No such file or directory，切到数据目录兜底
+    try:
+        os.chdir(APP_DIR)
+    except OSError:
+        pass
 COOKIE_FILE = APP_DIR / "cookies.json"
 PAN_HOME_URL = "https://pan.baidu.com/disk/main"
 PAN_REFERER = "https://pan.baidu.com/"
@@ -214,6 +223,19 @@ def parse_manual_cookie(text: str, target: str = "yike") -> dict:
     return result
 
 
+def _browser_request_json(context, url: str, params: dict, referer: str):
+    """用浏览器自己的会话发请求（不经过 httpx），返回 (HTTP 状态, JSON, 文本片段)。"""
+    resp = context.request.get(url, params=params, headers={"Referer": referer}, timeout=20000)
+    text = resp.text()
+    try:
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+    return int(resp.status), data, str(text[:120]).replace("\n", " ")
+
+
 def browser_login(status_cb: Optional[Callable[[str], None]] = None, timeout: int = 300,
                   target: str = "yike") -> list[dict]:
     """打开本机 Chrome/Edge 扫码登录，等接口真正返回成功再保存。必须工作线程调用。
@@ -221,6 +243,10 @@ def browser_login(status_cb: Optional[Callable[[str], None]] = None, timeout: in
     target="yike" 打开一刻相册并校验相册接口；
     target="pan"  打开百度网盘（pan.baidu.com）并校验网盘目录接口。
     两个站点各有独立 STOKEN，必须分别登录，Cookie 按域名合并保存。
+
+    校验直接用浏览器自身的会话（context.request），不再在 Python 侧反复重建
+    httpx 会话：打包环境下任何一次会话创建失败都会让整个登录中断（表现为
+    英文异常 [Errno 2]），所以这里把校验彻底交给浏览器。
     """
     try:
         from playwright.sync_api import sync_playwright
@@ -237,132 +263,153 @@ def browser_login(status_cb: Optional[Callable[[str], None]] = None, timeout: in
             status_cb(msg)
 
     candidates = [
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C://Program Files//Google//Chrome//Application//chrome.exe",
+        r"C://Program Files (x86)//Google//Chrome//Application//chrome.exe",
+        r"C://Program Files (x86)//Microsoft//Edge//Application//msedge.exe",
+        r"C://Program Files//Microsoft//Edge//Application//msedge.exe",
     ]
     executable = next((p for p in candidates if os.path.isfile(p)), None)
     if executable is None:
         raise YikeError("未找到 Chrome 或 Edge 浏览器，请安装后重试，或使用手动粘贴 Cookie")
 
-    def build_client(raw_cookies: list[dict]) -> httpx.Client:
-        cookie_dict = _select_cookies(raw_cookies, host)
-        if is_pan:
-            return make_client(cookie_dict, referer=PAN_REFERER)
-        return make_client(cookie_dict)
-
-    def verify(cli: httpx.Client) -> bool:
-        if is_pan:
-            try:
-                netdisk_list_page(cli, "/", 1, num=1)
-                return True
-            except Exception:
-                return False
-        try:
-            return int(list_request(cli, num=1).get("errno", -1)) == 0
-        except Exception:
-            return False
-
     say(f"正在打开浏览器，请在页面中扫码登录{site}……")
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(
-            executable_path=executable,
-            headless=False,
-            args=["--disable-blink-features=AutomationControlled"],
-        )
-        context = browser.new_context(viewport={"width": 1280, "height": 800})
-        page = context.new_page()
-        page.goto(home, wait_until="domcontentloaded", timeout=60000)
-        deadline = time.time() + timeout
-        client: Optional[httpx.Client] = None
-        login_seen_at = 0.0
-        last_client_build = 0.0
-        last_wait_log = 0.0
-        CONFIRM_LIMIT = 90  # 检测到登录后最多确认 90 秒
-        RETRY_BUILD_INTERVAL = 3  # 每 3 秒用浏览器里的最新 Cookie 重建会话
+    try:
+        pw_manager = sync_playwright()
+        pw = pw_manager.start()
+    except Exception as exc:
+        raise YikeError(f"浏览器驱动启动失败（{exc}）。\n"
+                        f"可以先关掉杀毒软件/安全卫士再试，或用“手动粘贴 Cookie”导入。") from exc
+
+    browser = None
+    try:
         try:
-            while time.time() < deadline:
-                cookies = context.cookies()
-                names = {c.get("name", "") for c in cookies}
-                # 网盘必须同时有 BDUSS 和 pan 域下的 STOKEN，否则接口一定失败
-                ready = "BDUSS" in names and (not is_pan or "STOKEN" in names)
-                if not ready:
-                    time.sleep(1)
-                    continue
-
-                now = time.time()
-                if not login_seen_at:
-                    login_seen_at = now
-                    last_wait_log = now
-                    say(f"已检测到{site}登录，正在确认登录状态（通常几秒，最多约 90 秒）……")
-                    try:
-                        if client is not None:
-                            client.close()
-                    except Exception:
-                        pass
-                    client = build_client(cookies)
-                    if not is_pan:
-                        warmup_session(client)
-                    last_client_build = now
-
-                # 百度会在登录后陆续写入多个 Cookie，定期用最新的重建客户端
-                if now - last_client_build >= RETRY_BUILD_INTERVAL:
-                    try:
-                        if client is not None:
-                            client.close()
-                    except Exception:
-                        pass
-                    client = build_client(cookies)
-                    if not is_pan:
-                        warmup_session(client)
-                    last_client_build = now
-
-                if client is not None and verify(client):
-                    # 浏览器里的完整 Cookie（含域名）+ 会话中补写的 Cookie，一起按域合并保存
-                    records = [c for c in cookies if c.get("name")]
-                    try:
-                        for c in client.cookies.jar:
-                            records.append({"name": c.name, "value": c.value, "domain": host})
-                    except Exception:
-                        pass
-                    final = _select_cookies(records, host)
-                    bdstoken = getattr(client, "_yike_bdstoken", "")
-                    save_cookies(records, bdstoken=bdstoken)
-                    say(f"{site}登录已确认，Cookie 已保存")
-                    browser.close()
-                    return [{"name": k, "value": v} for k, v in final.items()]
-
-                now = time.time()
-                if now - last_wait_log >= 30:
-                    if is_pan:
-                        say("仍在确认网盘登录，请在浏览器里确认已进入百度网盘首页（网盘页），"
-                            "而不是停在一刻相册……")
-                    else:
-                        say("仍在确认登录，请在浏览器里确认已真正进入一刻相册首页……")
-                    last_wait_log = now
-                if now - login_seen_at >= CONFIRM_LIMIT or now + 2 > deadline:
-                    break
-                time.sleep(1)
-            browser.close()
-            if is_pan:
-                raise YikeError(
-                    "扫码后网盘接口一直返回登录失效。\n"
-                    "请在浏览器里确认已进入百度网盘首页（pan.baidu.com/disk/main）并完成登录；\n"
-                    "再不行就用“手动粘贴 Cookie”：在 pan.baidu.com 登录后按 F12，\n"
-                    "Network 里复制任意请求的完整 Cookie（必须含 BDUSS、STOKEN）。"
-                )
-            raise YikeError(
-                "扫码后接口一直返回登录失效（errno=-6）。\n"
-                "请在浏览器里确认已真正进入一刻相册首页，然后用“手动粘贴 Cookie”重新导入；\n"
-                "也可以先点“清除登录”再扫码一次。"
+            browser = pw.chromium.launch(
+                executable_path=executable,
+                headless=False,
+                args=["--disable-blink-features=AutomationControlled"],
             )
-        finally:
-            if client is not None:
-                try:
-                    client.close()
-                except Exception:
-                    pass
+            context = browser.new_context(viewport={"width": 1280, "height": 800})
+            page = context.new_page()
+        except Exception as exc:
+            raise YikeError(f"无法启动本机 Chrome/Edge（{exc}）。\n"
+                            f"请确认浏览器能正常打开，或用“手动粘贴 Cookie”导入。") from exc
+
+        try:
+            page.goto(home, wait_until="domcontentloaded", timeout=60000)
+        except Exception:
+            say("首页加载有点慢，窗口已经打开了，请直接在窗口里完成登录……")
+
+        def verify_in_browser() -> tuple[bool, str]:
+            """返回 (是否已登录, 失败详情)。"""
+            try:
+                if is_pan:
+                    code, data, snip = _browser_request_json(
+                        context, NETDISK_LIST_API,
+                        {"dir": "/", "web": "1", "order": "name",
+                         "showempty": "0", "num": "1", "page": "1"},
+                        PAN_REFERER)
+                    errno = int(data.get("errno", -1)) if data else -1
+                    if errno == 0:
+                        return True, ""
+                    return False, f"网盘接口 errno={errno}（HTTP {code}）"
+                detail = ""
+                for base in LIST_PARAM_SETS:
+                    params = dict(base)
+                    params["num"] = "1"
+                    code, data, snip = _browser_request_json(
+                        context, API_BASE + LIST_ENDPOINT, params, HOME_URL)
+                    errno = int(data.get("errno", -1)) if data else -1
+                    if errno == 0:
+                        return True, ""
+                    detail = f"相册接口 errno={errno}（HTTP {code}）"
+                return False, detail or "相册接口未返回有效数据"
+            except Exception as exc:
+                return False, f"校验请求失败：{type(exc).__name__}: {exc}"
+
+        deadline = time.time() + timeout
+        login_seen_at = 0.0
+        last_wait_log = 0.0
+        last_detail = ""
+        CONFIRM_LIMIT = 90  # 检测到登录后最多确认 90 秒
+
+        while time.time() < deadline:
+            try:
+                cookies = context.cookies()
+            except Exception as exc:
+                raise YikeError(f"扫码窗口被关闭或会话已中断（{exc}）。\n"
+                                f"请重新点“扫码登录”，并在窗口开着的时候完成扫码。") from exc
+
+            # 按域名取 Cookie：相册和网盘的 STOKEN 互不通用，不能只看名字
+            host_cookies = _select_cookies(cookies, host)
+            ready = "BDUSS" in host_cookies and (not is_pan or "STOKEN" in host_cookies)
+            if not ready:
+                time.sleep(1)
+                continue
+
+            now = time.time()
+            if not login_seen_at:
+                login_seen_at = now
+                last_wait_log = now
+                say(f"已检测到{site}登录，正在确认登录状态（通常几秒，最多约 90 秒）……")
+
+            ok, detail = verify_in_browser()
+            if ok:
+                records = [{"name": c.get("name", ""), "value": c.get("value", ""),
+                            "domain": c.get("domain", "")} for c in cookies if c.get("name")]
+                bdstoken = ""
+                if not is_pan:
+                    try:
+                        _, data, _ = _browser_request_json(
+                            context, "https://pan.baidu.com/api/gettemplatevariable",
+                            {"fields": '["bdstoken","token","uk"]'}, PAN_REFERER)
+                        bdstoken = str((data.get("result") or {}).get("bdstoken") or "")
+                    except Exception:
+                        bdstoken = ""
+                save_cookies(records, bdstoken=bdstoken)
+                final = _select_cookies(records, host)
+                say(f"{site}登录已确认，Cookie 已保存")
+                return [{"name": k, "value": v} for k, v in final.items()]
+
+            if detail and detail != last_detail:
+                last_detail = detail
+                append_log(f"{site}登录校验：{detail}")
+
+            now = time.time()
+            if now - last_wait_log >= 30:
+                if is_pan:
+                    say("仍在确认网盘登录，请确认浏览器里已经进入百度网盘首页（网盘页），"
+                        f"当前状态：{detail or '等待接口返回'}……")
+                else:
+                    say("仍在确认登录，请确认浏览器里已经进入一刻相册首页，"
+                        f"当前状态：{detail or '等待接口返回'}……")
+                last_wait_log = now
+            if now - login_seen_at >= CONFIRM_LIMIT or now + 2 > deadline:
+                break
+            time.sleep(1)
+
+        if is_pan:
+            raise YikeError(
+                "扫码后网盘接口一直返回未登录。\n\n"
+                "1) 请确认浏览器窗口里已经进入百度网盘首页（pan.baidu.com/disk/main）；\n"
+                "2) 如果页面提示需要验证/滑块，请先在窗口里完成；\n"
+                "3) 还不行就用“手动粘贴 Cookie”：在 pan.baidu.com 登录后按 F12，\n"
+                "   Network 里复制任意请求的完整 Cookie（必须含 BDUSS、STOKEN）。"
+            )
+        raise YikeError(
+            "扫码后接口一直返回登录失效（errno=-6）。\n\n"
+            "请确认浏览器里已真正进入一刻相册首页，然后重试；\n"
+            "也可以先点“清除登录”再扫码，或用“手动粘贴 Cookie”导入。"
+        )
+    finally:
+        if browser is not None:
+            try:
+                browser.close()
+            except Exception:
+                pass
+        try:
+            pw_manager.stop()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------

@@ -1,5 +1,10 @@
 # PyInstaller 构建中间产物（非交付物）
 build/
+build_new/
+dist_new/
+*.spec.bak
+*.log
+*.old
 *.pyc
 __pycache__/
 

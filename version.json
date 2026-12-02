@@ -1,9 +1,9 @@
 {
-  "version": "1.2.1",
+  "version": "1.2.2",
   "download_url": "dist/YikeAlbumDownloader.exe",
-  "notes": "修复百度网盘登录：扫码登录按来源打开相册/网盘对应站点，Cookie 按域名分开保存互不覆盖，网盘需 BDUSS+STOKEN。",
-  "sha256": "c51c12de1f64048dfdf43dc16934da46da7d3765527fa70750b36ba52136aef9",
-  "size": 79017103,
-  "pub_date": "2026-12-01",
+  "notes": "修复百度网盘扫码登录报 [Errno 2]：确认登录改用浏览器自身会话，不再另开 HTTP 连接；网盘 STOKEN 按域名判定；登录失败写完整日志。",
+  "sha256": "bfac0ff766bb9a5a78a759f6a1e35fa838d5d21aebbbd407bd24763d11aae5ac",
+  "size": 79019338,
+  "pub_date": "2026-12-02",
   "mandatory": false
 }
