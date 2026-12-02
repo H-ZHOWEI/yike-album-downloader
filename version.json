@@ -1,9 +1,9 @@
 {
-  "version": "1.1.6",
+  "version": "1.2.0",
   "download_url": "dist/YikeAlbumDownloader.exe",
-  "notes": "修复预计剩余时间显示天文数字；登录状态颜色；备份标记改为全量归档（不限批次，重启后也有效）。",
-  "sha256": "a7c81aa6ac1ac7cdd1b41679c5d2122c8c2b25e55bd8e6b6edc7172684c182f2",
-  "size": 79004628,
+  "notes": "新增百度网盘文件夹下载：递归列目录、保留目录结构、PCS 通道可下超大文件，复用分批/续传/校验框架。",
+  "sha256": "1627666fa10c8a09f37b528ea7260c00f9ecbbe969e929ecf00f290f3bfcae99",
+  "size": 79012481,
   "pub_date": "2026-12-01",
   "mandatory": false
 }

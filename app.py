@@ -39,7 +39,10 @@ class App:
         self.root.geometry("1120x780")
         self.root.minsize(960, 700)
         self.cfg = core.load_config()
-        self.db = Database()
+        # 两个来源各自独立任务库，避免清单跳过逻辑互相污染
+        self.db_yike = Database()
+        self.db_netdisk = Database(core.APP_DIR / "tasks_netdisk.db")
+        self.db = self.db_yike
         self.engine: DownloadEngine | None = None
         self.manifest_stop = threading.Event()
         self.update_stop = threading.Event()
@@ -120,6 +123,20 @@ class App:
                         command=self.on_save_config).grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 0))
         ttk.Label(cfgf, text="提示：500GB 级别建议使用固态/机械硬盘单独存放，预留足够空间。",
                   foreground="#666").grid(row=2, column=3, columnspan=3, sticky="w", pady=(8, 0))
+
+        ttk.Label(cfgf, text="下载来源：").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        self.var_source = tk.StringVar(value="一刻相册")
+        self.cmb_source = ttk.Combobox(cfgf, textvariable=self.var_source, values=["一刻相册", "百度网盘文件夹"],
+                                       state="readonly", width=14)
+        self.cmb_source.grid(row=3, column=1, sticky="w", pady=(8, 0), padx=4)
+        self.cmb_source.bind("<<ComboboxSelected>>", lambda _e: self.on_source_change())
+        self.lbl_netdisk_dir = ttk.Label(cfgf, text="网盘文件夹路径：")
+        self.lbl_netdisk_dir.grid(row=3, column=2, sticky="w", pady=(8, 0), padx=(12, 0))
+        self.var_netdisk_dir = tk.StringVar(value="/")
+        self.ent_netdisk_dir = ttk.Entry(cfgf, textvariable=self.var_netdisk_dir, width=42)
+        self.ent_netdisk_dir.grid(row=3, column=3, columnspan=2, sticky="w", pady=(8, 0), padx=4)
+        ttk.Label(cfgf, text="如 /我的资源/备份",
+                  foreground="#666").grid(row=3, column=5, sticky="w", pady=(8, 0))
         cfgf.columnconfigure(1, weight=1)
 
         # 操作区
@@ -212,6 +229,9 @@ class App:
         self.var_batch_order.set(self.cfg.get("batch_order", "最早优先"))
         self.var_max_count.set(int(self.cfg.get("batch_max_count", 0) or 0))
         self.var_max_gb.set(float(self.cfg.get("batch_max_gb", 0) or 0))
+        self.var_source.set(self.cfg.get("source", "一刻相册"))
+        self.var_netdisk_dir.set(self.cfg.get("netdisk_dir", "/"))
+        self._apply_source(silent=True)
         self._refresh_login_status()
 
     def on_save_config(self) -> None:
@@ -226,6 +246,8 @@ class App:
             "batch_order": self.var_batch_order.get(),
             "batch_max_count": int(self.var_max_count.get() or 0),
             "batch_max_gb": float(self.var_max_gb.get() or 0),
+            "source": self.var_source.get(),
+            "netdisk_dir": self.var_netdisk_dir.get().strip() or "/",
         })
         core.save_config(self.cfg)
         if self.engine:
@@ -348,6 +370,28 @@ class App:
             self.var_dir.set(d)
             self.on_save_config()
 
+    def on_source_change(self) -> None:
+        try:
+            self._apply_source()
+        except RuntimeError:
+            # 下载中不允许切换，回退下拉框
+            self.var_source.set(self._source_current)
+
+    def _apply_source(self, silent: bool = False) -> None:
+        src = self.var_source.get()
+        is_netdisk = src == "百度网盘文件夹"
+        if self.engine and self.engine._running:
+            raise RuntimeError("engine-running")
+        self._source_current = src
+        self.db = self.db_netdisk if is_netdisk else self.db_yike
+        state = "normal" if is_netdisk else "disabled"
+        self.lbl_netdisk_dir.configure(state=state, foreground="#000" if is_netdisk else "#999")
+        self.ent_netdisk_dir.configure(state=state)
+        self.on_save_config()
+        self._refresh_stats()
+        if not silent:
+            self.log(f"已切换下载来源：{src}。" + ("填写网盘文件夹路径后点“获取完整清单”。" if is_netdisk else ""), "ok")
+
     def on_manifest(self) -> None:
         self.on_save_config()
         cookies = core.load_cookie_dict()
@@ -368,6 +412,21 @@ class App:
 
         def work():
             try:
+                if self._source_current == "百度网盘文件夹":
+                    root = (self.var_netdisk_dir.get().strip() or "/")
+                    files = core.netdisk_list_recursive(cookies, root, page_cb=page_cb,
+                                                        stop_event=self.manifest_stop)
+                    items = core.netdisk_normalize_items(files, root)
+                    self.db.upsert_items(items)
+                    self.db.skip_others({it["fsid"] for it in items})
+                    total = sum(it["size"] for it in items)
+                    self._ui(self.pb_manifest.stop)
+                    self._ui(lambda: self.pb_manifest.configure(mode="determinate", maximum=100, value=100))
+                    self._ui(self.var_manifest.set,
+                             f"{len(items)} 个文件，共 {human_size(total)}（含子目录，已保留网盘目录结构）")
+                    self._ui(self.log, f"网盘清单获取完成：{len(items)} 个文件，共 {human_size(total)}。", "ok")
+                    self._ui(self._refresh_stats)
+                    return
                 result = core.fetch_manifest(cookies, self.db, self.cfg.get("scope", "全部"),
                                              float(self.cfg.get("request_delay", 0.15)),
                                              page_cb=page_cb, stop_event=self.manifest_stop)
@@ -483,9 +542,13 @@ class App:
 
     def _launch_engine(self, batch_id: str) -> None:
         cookies = core.load_cookie_dict()
+        source = "netdisk" if self._source_current == "百度网盘文件夹" else "yike"
         self.engine = DownloadEngine(cookies, self.db, self.cfg,
                                      log_cb=self._log_engine, stats_cb=self._stats_engine,
-                                     batch_id=batch_id)
+                                     batch_id=batch_id, source=source)
+        self.engine.start()
+        if source == "netdisk":
+            self.log("网盘下载建议并发 4 线程以内，太高容易触发百度风控导致下载失败。", "ok")
         self.engine.start()
         self.btn_start.configure(state="disabled")
         self.btn_manifest.configure(state="disabled")

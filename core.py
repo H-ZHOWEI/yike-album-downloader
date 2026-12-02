@@ -277,11 +277,12 @@ def browser_login(status_cb: Optional[Callable[[str], None]] = None, timeout: in
 # HTTP 客户端
 # ---------------------------------------------------------------------------
 
-def make_client(cookies: dict, timeout: int = 60) -> httpx.Client:
+def make_client(cookies: dict, timeout: int = 60, user_agent: Optional[str] = None,
+                referer: Optional[str] = None) -> httpx.Client:
     headers = {
-        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"),
-        "Referer": "https://photo.baidu.com/",
+        "User-Agent": user_agent or ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"),
+        "Referer": referer or "https://photo.baidu.com/",
         "Accept": "application/json, text/plain, */*",
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
@@ -451,6 +452,143 @@ def media_type(item: dict) -> str:
     return "image"
 
 
+# ---------------------------------------------------------------------------
+# 百度网盘文件夹下载
+# ---------------------------------------------------------------------------
+
+NETDISK_LIST_API = "https://pan.baidu.com/api/list"
+NETDISK_PCS_API = "https://d.pcs.baidu.com/rest/2.0/pcs/file"
+# 百度网盘官方开放平台的 app_id，PCS 下载通道使用的公开接口（BaiduPCS-Go 等开源工具同款）
+NETDISK_APP_ID = "250528"
+
+
+def netdisk_list_page(client: httpx.Client, dir_path: str, page: int, num: int = 1000) -> dict:
+    """列目录单页。errno: 0 成功；-6/111 登录无效；-7 目录不存在；-9 文件不存在。"""
+    resp = client.get(NETDISK_LIST_API, params={
+        "dir": dir_path, "web": "1", "order": "name", "showempty": "0",
+        "num": str(num), "page": str(page),
+    }, timeout=30)
+    try:
+        data = resp.json()
+    except Exception as exc:
+        raise ApiError(-1, f"网盘目录接口返回的不是 JSON：{resp.text[:120]}") from exc
+    errno = int(data.get("errno", -1))
+    if errno == 0:
+        return data
+    if errno in (-6, 111, 31034, -1):
+        raise LoginRequired(f"网盘登录状态无效（errno={errno}），请点“清除登录”后重新扫码，"
+                            "或手动粘贴完整 Cookie（必须含 BDUSS、STOKEN）")
+    if errno == -7:
+        raise ApiError(errno, f"目录不存在或路径有误：{dir_path}（路径需以 / 开头，注意大小写）")
+    if errno == -8:
+        raise ApiError(errno, f"目录 {dir_path} 下存在同名文件冲突，请换一个目录再试")
+    raise ApiError(errno, f"网盘目录接口错误 errno={errno}")
+
+
+def netdisk_list_recursive(
+    cookies: dict,
+    root_dir: str,
+    page_cb: Optional[Callable[[int, int, int], None]] = None,
+    stop_event: Optional[threading.Event] = None,
+    delay: float = 0.1,
+) -> list[dict]:
+    """递归列出网盘文件夹下所有文件（含子目录），返回原始条目列表。
+
+    只读取目录结构，不会修改云端任何内容。
+    """
+    if not cookies:
+        raise LoginRequired("请先扫码登录")
+    client = make_client(cookies)
+    files: list[dict] = []
+    seen: set[str] = set()
+    page_counter = [0]
+
+    def walk(d: str) -> None:
+        page = 1
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                raise StopRequested("已停止获取清单")
+            data = netdisk_list_page(client, d, page)
+            entries = data.get("list") or []
+            if not entries:
+                break
+            for e in entries:
+                if e.get("isdir"):
+                    walk(str(e.get("path") or ""))
+                else:
+                    fsid = str(e.get("fs_id") or "")
+                    if fsid and fsid not in seen:
+                        seen.add(fsid)
+                        files.append(e)
+            page_counter[0] += 1
+            if page_cb:
+                page_cb(page_counter[0], len(seen), len(files))
+            if len(entries) < num_limit[0]:
+                break
+            page += 1
+            if delay:
+                time.sleep(delay)
+
+    num_limit = [1000]
+    try:
+        walk(root_dir)
+    finally:
+        client.close()
+    return files
+
+
+def netdisk_normalize_items(entries: list[dict], root_dir: str) -> list[dict]:
+    """把网盘目录条目转成任务库条目，保留网盘内的相对目录结构。"""
+    root = root_dir.rstrip("/") or "/"
+    items = []
+    for e in entries:
+        path = str(e.get("path") or "")
+        name = str(e.get("server_filename") or Path(path).name)
+        # 相对路径：root=/a/b 时 /a/b/c/x.jpg -> c/x.jpg
+        rel = path[len(root):].lstrip("/") if path.startswith(root) else name
+        ext = Path(path).suffix.lower()
+        try:
+            mtime = int(e.get("server_mtime") or 0)
+        except Exception:
+            mtime = 0
+        items.append({
+            "fsid": "nd_" + str(e.get("fs_id") or ""),
+            "path": path,
+            "name": name,
+            "size": int(e.get("size") or 0),
+            "md5": str(e.get("md5") or ""),
+            "date_text": "",
+            "shoot_time": mtime,
+            "media_type": "file",
+            "ext": ext,
+            "rel_path": rel or name,
+        })
+    return items
+
+
+def netdisk_download_url(path: str) -> str:
+    """构造 PCS 直链下载地址（GET 后自动 302 到文件流）。"""
+    from urllib.parse import quote
+    return f"{NETDISK_PCS_API}?method=download&path={quote(path)}&app_id={NETDISK_APP_ID}"
+
+
+def netdisk_raise_stream_error(body: bytes) -> None:
+    """PCS 下载返回 JSON 时解析错误码并抛出对应异常。"""
+    try:
+        err = json.loads(body.decode("utf-8", "ignore"))
+    except Exception:
+        err = {}
+    code = int(err.get("error_code") or err.get("errno") or -1)
+    msg = str(err.get("error_msg") or err.get("errmsg") or "")
+    if code in (111, -6):
+        raise LoginRequired(f"网盘登录状态无效（{code}），请重新扫码登录或手动粘贴完整 Cookie")
+    if code in (2, 31066, -9):
+        raise ApiError(code, "文件在网盘中不存在（可能已被移动或删除），重新获取清单即可")
+    if code in (4, 9, 12):
+        raise VipRequired(f"该文件需要百度网盘会员权限才能下载（错误码 {code} {msg}）".rstrip())
+    raise ApiError(code, f"下载失败（{code} {msg}）".rstrip())
+
+
 def normalize_item(item: dict, media: str) -> dict:
     extra = item.get("extra_info") or {}
     date_text = str(extra.get("date_time") or "")
@@ -551,7 +689,8 @@ class Database:
             rows.append((
                 it["fsid"], it.get("path", ""), it.get("name", ""), it.get("size", 0),
                 it.get("md5", ""), it.get("date_text", ""), it.get("shoot_time", 0),
-                it.get("media_type", "image"), it.get("ext", ""), "", "pending", 0, 0, "", now, "",
+                it.get("media_type", "image"), it.get("ext", ""), it.get("rel_path", ""),
+                "pending", 0, 0, "", now, "",
             ))
         with self.lock:
             self.conn.executemany("""
@@ -846,6 +985,7 @@ class DownloadEngine:
         log_cb: Optional[Callable[[str], None]] = None,
         stats_cb: Optional[Callable[[EngineStats], None]] = None,
         batch_id: Optional[str] = None,
+        source: str = "yike",
     ):
         self.cookies = cookies
         self.db = db
@@ -853,6 +993,7 @@ class DownloadEngine:
         self.log_cb = log_cb
         self.stats_cb = stats_cb
         self.batch_id = batch_id or ""
+        self.source = source
         self.stop_event = threading.Event()
         self.pause_event = threading.Event()
         self.stats = EngineStats()
@@ -905,7 +1046,12 @@ class DownloadEngine:
             self.stats_cb(self.stats)
 
     def _worker(self, idx: int) -> None:
-        client = make_client(self.cookies, timeout=int(self.cfg.get("timeout", 180)))
+        if self.source == "netdisk":
+            # PCS 下载通道要求 netdisk UA，否则会被限制甚至返回错误页
+            client = make_client(self.cookies, timeout=int(self.cfg.get("timeout", 180)),
+                                 user_agent="netdisk;", referer="https://pan.baidu.com/")
+        else:
+            client = make_client(self.cookies, timeout=int(self.cfg.get("timeout", 180)))
         try:
             while not self.stop_event.is_set():
                 while self.pause_event.is_set() and not self.stop_event.is_set():
@@ -959,7 +1105,10 @@ class DownloadEngine:
             while self.pause_event.is_set() and not self.stop_event.is_set():
                 time.sleep(0.2)
             try:
-                dlink = get_download_link(client, fsid)
+                if self.source == "netdisk":
+                    dlink = netdisk_download_url(item.get("path") or "")
+                else:
+                    dlink = get_download_link(client, fsid)
                 existing = dest.stat().st_size if dest.exists() else 0
                 headers = {}
                 mode = "wb"
@@ -976,6 +1125,10 @@ class DownloadEngine:
                 self.log(f"[下载] {rel}（线程{idx}{'，第' + str(attempt) + '次尝试' if attempt > 1 else ''}）")
                 with client.stream("GET", dlink, headers=headers,
                                    timeout=httpx.Timeout(int(self.cfg.get("timeout", 180)), connect=30)) as resp:
+                    # PCS 通道出错时返回 200 + JSON（而不是文件流），提前识别给出中文提示
+                    if self.source == "netdisk" and resp.status_code == 200 \
+                            and "json" in (resp.headers.get("content-type") or "").lower():
+                        netdisk_raise_stream_error(resp.read())
                     if resp.status_code == 416:
                         # 服务端不支持该 Range，从头下载
                         dest.unlink(missing_ok=True)
