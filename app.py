@@ -135,8 +135,11 @@ class App:
         self.lbl_netdisk_dir.grid(row=3, column=2, sticky="w", pady=(8, 0), padx=(12, 0))
         self.var_netdisk_dir = tk.StringVar(value="/")
         self.ent_netdisk_dir = ttk.Entry(cfgf, textvariable=self.var_netdisk_dir, width=42)
-        self.ent_netdisk_dir.grid(row=3, column=3, columnspan=2, sticky="w", pady=(8, 0), padx=4)
-        ttk.Label(cfgf, text="如 /我的资源/备份",
+        self.ent_netdisk_dir.grid(row=3, column=3, sticky="w", pady=(8, 0), padx=4)
+        self.btn_browse_netdisk = ttk.Button(cfgf, text="浏览…", width=8,
+                                             command=self.on_browse_netdisk)
+        self.btn_browse_netdisk.grid(row=3, column=4, sticky="w", pady=(8, 0), padx=(0, 4))
+        ttk.Label(cfgf, text="点“浏览…”直接选文件夹，或粘贴网盘路径",
                   foreground="#666").grid(row=3, column=5, sticky="w", pady=(8, 0))
         cfgf.columnconfigure(1, weight=1)
 
@@ -382,6 +385,89 @@ class App:
 
         ttk.Button(win, text="保存", command=save).pack(pady=8)
 
+    def on_browse_netdisk(self) -> None:
+        """打开一个只读的网盘目录浏览器，双击进入子目录，选中后填回路径框。"""
+        cookies = self._cookies_for_source()
+        if not cookies:
+            messagebox.showwarning("未登录", "请先登录百度网盘（切到“百度网盘文件夹”后点“扫码登录”）。")
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title("选择百度网盘文件夹")
+        win.geometry("600x460")
+        win.transient(self.root)
+        var_cur = tk.StringVar(value=core.normalize_netdisk_path(self.var_netdisk_dir.get() or "/"))
+
+        ttk.Label(win, text="当前目录（可直接粘贴网盘路径后回车）：").pack(anchor="w", padx=12, pady=(10, 2))
+        ent = ttk.Entry(win, textvariable=var_cur, width=70)
+        ent.pack(fill="x", padx=12)
+        lst = tk.Listbox(win, height=16, activestyle="dotbox")
+        lst.pack(fill="both", expand=True, padx=12, pady=8)
+        var_status = tk.StringVar(value="正在读取目录…")
+        ttk.Label(win, textvariable=var_status, foreground="#555").pack(anchor="w", padx=12)
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", pady=10)
+        ttk.Button(bar, text="↑ 上一级", width=10,
+                   command=lambda: go_up()).pack(side="left", padx=(12, 4))
+        ttk.Button(bar, text="刷新", width=8,
+                   command=lambda: load()).pack(side="left", padx=4)
+        ttk.Button(bar, text="选择此目录", width=14,
+                   command=lambda: choose()).pack(side="right", padx=12)
+
+        def fill(dirs: list[dict], path: str) -> None:
+            lst.delete(0, "end")
+            if path != "/":
+                lst.insert("end", ".. （上一级）")
+            for d in dirs:
+                lst.insert("end", d["name"])
+            var_status.set(f"{path}｜{len(dirs)} 个子文件夹（双击进入）")
+
+        def load() -> None:
+            path = core.normalize_netdisk_path(var_cur.get())
+            var_cur.set(path)
+            var_status.set(f"正在读取 {path} …")
+            lst.delete(0, "end")
+
+            def work():
+                try:
+                    dirs = core.netdisk_list_dirs(cookies, path)
+                    self._ui(fill, dirs, path)
+                except Exception as exc:
+                    self._ui(lambda: (lst.delete(0, "end"), var_status.set(f"读取失败：{exc}")))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def go_up() -> None:
+            path = core.normalize_netdisk_path(var_cur.get())
+            if path == "/":
+                return
+            var_cur.set(path.rsplit("/", 1)[0] or "/")
+            load()
+
+        def on_double(_event) -> None:
+            sel = lst.curselection()
+            if not sel:
+                return
+            name = lst.get(sel[0])
+            if name.startswith(".."):
+                go_up()
+                return
+            path = core.normalize_netdisk_path(var_cur.get())
+            child = (path.rstrip("/") + "/" + name) if path != "/" else ("/" + name)
+            var_cur.set(child)
+            load()
+
+        def choose() -> None:
+            path = core.normalize_netdisk_path(var_cur.get())
+            self.var_netdisk_dir.set(path)
+            self.on_save_config()
+            self.log(f"已选择网盘文件夹：{path}", "ok")
+            win.destroy()
+
+        lst.bind("<Double-Button-1>", on_double)
+        ent.bind("<Return>", lambda _e: load())
+        load()
+
     def on_clear_cookie(self) -> None:
         if messagebox.askyesno("确认", "确定要清除本机保存的登录信息吗？清除后需要重新扫码登录。"):
             core.clear_cookies()
@@ -411,6 +497,7 @@ class App:
         state = "normal" if is_netdisk else "disabled"
         self.lbl_netdisk_dir.configure(state=state, foreground="#000" if is_netdisk else "#999")
         self.ent_netdisk_dir.configure(state=state)
+        self.btn_browse_netdisk.configure(state=state)
         self.on_save_config()
         self._refresh_stats()
         self._refresh_login_status()
@@ -440,7 +527,8 @@ class App:
         def work():
             try:
                 if self._source_current == "百度网盘文件夹":
-                    root = (self.var_netdisk_dir.get().strip() or "/")
+                    root = core.normalize_netdisk_path(self.var_netdisk_dir.get() or "/")
+                    self._ui(self.var_netdisk_dir.set, root)
                     files = core.netdisk_list_recursive(cookies, root, page_cb=page_cb,
                                                         stop_event=self.manifest_stop)
                     items = core.netdisk_normalize_items(files, root)
@@ -468,6 +556,11 @@ class App:
                 self._ui(self.log, f"获取清单失败：{exc}", "bad")
                 if isinstance(exc, core.LoginRequired):
                     self._ui(messagebox.showwarning, "登录失效", "请重新扫码登录。")
+                elif isinstance(exc, core.ApiError) and exc.errno == -9 and self._is_netdisk():
+                    def ask_browse():
+                        if messagebox.askyesno("目录不存在", f"{exc}\n\n要打开目录浏览器重新选择吗？"):
+                            self.on_browse_netdisk()
+                    self._ui(ask_browse)
                 else:
                     self._ui(messagebox.showerror, "获取清单失败", str(exc))
             finally:

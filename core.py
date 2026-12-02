@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable, Optional
+from urllib.parse import unquote
 
 import httpx
 
@@ -623,9 +624,52 @@ def netdisk_list_page(client: httpx.Client, dir_path: str, page: int, num: int =
                             "或手动粘贴完整 Cookie（必须含 BDUSS、STOKEN）")
     if errno == -7:
         raise ApiError(errno, f"目录不存在或路径有误：{dir_path}（路径需以 / 开头，注意大小写）")
+    if errno == -9:
+        raise ApiError(errno, f"目录不存在或不可访问：{dir_path}\n"
+                              f"请点“浏览…”直接从网盘里选文件夹，或按 F12 从网页地址栏复制路径"
+                              f"（地址栏里的 %2F 等编码会自动解码）")
     if errno == -8:
         raise ApiError(errno, f"目录 {dir_path} 下存在同名文件冲突，请换一个目录再试")
     raise ApiError(errno, f"网盘目录接口错误 errno={errno}")
+
+
+def normalize_netdisk_path(text: str) -> str:
+    """整理网盘路径：去空格、解码 %2F 这类网址编码、统一以 / 开头、去掉末尾斜杠。"""
+    path = (text or "").strip().replace("\\", "/")
+    if "%" in path:
+        try:
+            path = unquote(path)
+        except Exception:
+            pass
+    if not path.startswith("/"):
+        path = "/" + path
+    while len(path) > 1 and path.endswith("/"):
+        path = path[:-1]
+    return path
+
+
+def netdisk_list_dirs(cookies: dict, dir_path: str, max_pages: int = 20) -> list[dict]:
+    """列出某个目录下的子文件夹，供界面“浏览…”使用（只读，不修改网盘）。"""
+    if not cookies:
+        raise LoginRequired("请先扫码登录百度网盘")
+    client = make_client(cookies, referer=PAN_REFERER)
+    dirs: list[dict] = []
+    seen: set[str] = set()
+    for page in range(1, max_pages + 1):
+        data = netdisk_list_page(client, dir_path, page, num=1000)
+        entries = data.get("list") or []
+        if not entries:
+            break
+        for e in entries:
+            if not e.get("isdir"):
+                continue
+            path = str(e.get("path") or "")
+            name = str(e.get("filename") or path.rsplit("/", 1)[-1])
+            if path and path not in seen:
+                seen.add(path)
+                dirs.append({"name": name, "path": path})
+    dirs.sort(key=lambda d: d["name"])
+    return dirs
 
 
 def netdisk_list_recursive(
