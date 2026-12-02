@@ -1,9 +1,9 @@
 {
-  "version": "1.2.9",
+  "version": "1.3.0",
   "download_url": "dist/YikeAlbumDownloader.exe",
-  "notes": "更新下载提速：8 段并发 + 镜像竞速（新增 ghfast.top 等加速镜像）+ 实时速度显示。",
-  "sha256": "63973a5fc05545aa0657d2adc571712726527a9e9f99d177b730fd2865158355",
-  "size": 79032732,
+  "notes": "新增下载完成后自动关机（60 秒可取消）、下载期间阻止电脑睡眠（锁屏黑屏不影响）、断点续传恢复与启动进度提示。",
+  "sha256": "eacc3eb1eaf7aefbe2326a4121cf5330b5dad2534728f965999314b7ed6eb78b",
+  "size": 79036376,
   "pub_date": "2026-12-02",
   "mandatory": false
 }

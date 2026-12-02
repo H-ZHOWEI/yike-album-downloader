@@ -88,6 +88,16 @@ class App:
         self.banner.pack(fill="x")
         self.banner.pack_forget()
 
+        # 非模态自动关机横幅
+        self.shutdown_banner = ttk.Frame(self.root, padding=(12, 8))
+        self.var_shutdown = tk.StringVar()
+        ttk.Label(self.shutdown_banner, textvariable=self.var_shutdown,
+                  foreground="#a01515", font=("Microsoft YaHei UI", 10, "bold")).pack(side="left")
+        ttk.Button(self.shutdown_banner, text="取消关机（电脑今晚不用关）",
+                   command=self.on_cancel_shutdown, width=22).pack(side="right", padx=4)
+        self.shutdown_banner.pack(fill="x")
+        self.shutdown_banner.pack_forget()
+
         self.main_frame = ttk.Frame(self.root, padding=(12, 4, 12, 8))
         self.main_frame.pack(fill="both", expand=True)
 
@@ -122,8 +132,11 @@ class App:
         self.var_md5 = tk.BooleanVar(value=False)
         ttk.Checkbutton(cfgf, text="下载后校验 MD5（更慢，但更保险）", variable=self.var_md5,
                         command=self.on_save_config).grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        self.var_auto_shutdown = tk.BooleanVar(value=False)
+        ttk.Checkbutton(cfgf, text="下载完成后自动关机（60 秒倒计时，可取消）", variable=self.var_auto_shutdown,
+                        command=self.on_save_config).grid(row=2, column=3, sticky="w", pady=(8, 0))
         ttk.Label(cfgf, text="提示：500GB 级别建议使用固态/机械硬盘单独存放，预留足够空间。",
-                  foreground="#666").grid(row=2, column=3, columnspan=3, sticky="w", pady=(8, 0))
+                  foreground="#666").grid(row=2, column=4, columnspan=2, sticky="w", pady=(8, 0))
 
         ttk.Label(cfgf, text="下载来源：").grid(row=3, column=0, sticky="w", pady=(8, 0))
         self.var_source = tk.StringVar(value="一刻相册")
@@ -228,6 +241,7 @@ class App:
         self.var_org.set(self.cfg.get("organize", "年月"))
         self.var_scope.set(self.cfg.get("scope", "全部"))
         self.var_md5.set(bool(self.cfg.get("verify_md5", False)))
+        self.var_auto_shutdown.set(bool(self.cfg.get("auto_shutdown", False)))
         self.var_date_from.set(self.cfg.get("batch_date_from", ""))
         self.var_date_to.set(self.cfg.get("batch_date_to", ""))
         self.var_batch_order.set(self.cfg.get("batch_order", "最早优先"))
@@ -237,6 +251,8 @@ class App:
         self.var_netdisk_dir.set(self.cfg.get("netdisk_dir", "/"))
         self._apply_source(silent=True)
         self._refresh_login_status()
+        self._user_stopped = False
+        self.root.after(800, self._log_resume_hint)
 
     def on_save_config(self) -> None:
         self.cfg.update({
@@ -245,6 +261,7 @@ class App:
             "organize": self.var_org.get(),
             "scope": self.var_scope.get(),
             "verify_md5": bool(self.var_md5.get()),
+            "auto_shutdown": bool(self.var_auto_shutdown.get()),
             "batch_date_from": self.var_date_from.get().strip(),
             "batch_date_to": self.var_date_to.get().strip(),
             "batch_order": self.var_batch_order.get(),
@@ -685,14 +702,26 @@ class App:
         self.btn_preview_batch.configure(state="disabled")
         self.btn_pause.configure(state="normal", text="暂停")
         self.btn_stop.configure(state="normal")
+        self._user_stopped = False
+        core.keep_system_awake(True)
+        self.log("下载期间电脑不会自动睡眠（锁屏、黑屏都不影响下载，可以放心离开）。", "ok")
         self.log("开始下载。", "ok")
 
         def monitor():
             for t in list(self.engine._threads):
                 t.join()
             self.engine._running = False
+            core.keep_system_awake(False)
 
             def reset():
+                # 自然下载完成（不是手动停止）且勾选了自动关机 → 安排关机
+                auto = False
+                try:
+                    auto = bool(self.var_auto_shutdown.get())
+                except Exception:
+                    auto = False
+                if auto and not self._user_stopped:
+                    self._arm_shutdown()
                 self.btn_start.configure(state="normal")
                 self.btn_manifest.configure(state="normal")
                 self.btn_start_batch.configure(state="normal")
@@ -737,6 +766,7 @@ class App:
             self.btn_pause.configure(text="继续")
 
     def on_stop(self) -> None:
+        self._user_stopped = True
         if self.engine:
             engine = self.engine
             engine.stop()
@@ -759,6 +789,48 @@ class App:
                 self._ui(reset)
 
             threading.Thread(target=wait_and_reset, daemon=True).start()
+
+    def _arm_shutdown(self) -> None:
+        """下载自然完成后安排关机（60 秒倒计时，界面横幅可取消）。"""
+        if core.schedule_shutdown(60):
+            self.var_shutdown.set("下载完成，60 秒后自动关机。正在保存最后的数据……")
+            self.shutdown_banner.pack(fill="x", before=self.main_frame)
+            self.log("下载完成，已安排 60 秒后自动关机。点横幅上的“取消关机”可停止。", "ok")
+        else:
+            self.log("下载完成。自动关机安排失败（系统拒绝），请手动关机。", "bad")
+
+    def on_cancel_shutdown(self) -> None:
+        if core.cancel_shutdown():
+            self.log("已取消自动关机。", "ok")
+        else:
+            self.log("取消关机失败（可能倒计时已结束或系统未安排关机）。", "bad")
+        try:
+            self.shutdown_banner.pack_forget()
+        except Exception:
+            pass
+
+    def _log_resume_hint(self) -> None:
+        """启动时检测上次任务，提示可断点续传。"""
+        try:
+            s = self.db.stats()
+        except Exception:
+            return
+        total = sum(v for v in s.values() if isinstance(v, int))
+        if not total:
+            return
+        parts = []
+        if s.get("done"):
+            parts.append(f"已下载 {s['done']}")
+        if s.get("pending"):
+            parts.append(f"待下载 {s['pending']}")
+        if s.get("failed"):
+            parts.append(f"失败 {s['failed']}")
+        if s.get("downloading"):
+            parts.append(f"中断 {s['downloading']}")
+        if not parts:
+            return
+        self.log("检测到上次任务：" + "、".join(parts)
+                 + "。直接点“② 开始下载”即可从断点继续，已完成的不会重复下载。", "ok")
 
     def on_retry(self) -> None:
         n = self.db.retry_failed()
@@ -866,6 +938,12 @@ class App:
     def _on_close(self) -> None:
         if self.engine:
             self.engine.stop()
+        core.keep_system_awake(False)
+        # 手动关窗口说明人在电脑前，取消之前安排的自动关机（避免人还在用电脑却关机）
+        try:
+            core.cancel_shutdown()
+        except Exception:
+            pass
         try:
             core.flush_log_buffer()
         except Exception:

@@ -119,6 +119,47 @@ def save_config(cfg: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
+# 系统电源 / 自动关机
+# ---------------------------------------------------------------------------
+
+def keep_system_awake(on: bool) -> None:
+    """下载期间阻止 Windows 自动睡眠（锁屏、黑屏不影响下载，睡眠才会）。
+
+    用系统 API SetThreadExecutionState，只阻止"睡眠"，不阻止锁屏，
+    也不会在系统里留下任何需要清理的后台进程。
+    """
+    try:
+        import ctypes
+        ES_CONTINUOUS = 0x80000000
+        ES_SYSTEM_REQUIRED = 0x00000001
+        flags = ES_CONTINUOUS | (ES_SYSTEM_REQUIRED if on else 0)
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+    except Exception:
+        pass
+
+
+def schedule_shutdown(seconds: int = 60) -> bool:
+    """安排 Windows 关机（默认 60 秒倒计时），返回是否成功。可用 cancel_shutdown 取消。"""
+    try:
+        import subprocess
+        r = subprocess.run(["shutdown", "/s", "/t", str(int(seconds))],
+                           capture_output=True, timeout=10)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def cancel_shutdown() -> bool:
+    """取消已安排的关机（shutdown /a）。"""
+    try:
+        import subprocess
+        r = subprocess.run(["shutdown", "/a"], capture_output=True, timeout=10)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
 # Cookie
 # ---------------------------------------------------------------------------
 
@@ -947,6 +988,17 @@ class Database:
             self.conn.execute("UPDATE items SET status='pending' WHERE status='downloading'")
             self.conn.commit()
 
+    def reset_downloading(self) -> int:
+        """把卡在 downloading 的任务放回待下载队列（软件被强关/断电后的恢复入口）。
+
+        bytes_done 与半截文件都保留，继续下载时会从断点续传，不会重头下载。
+        """
+        with self.lock:
+            cur = self.conn.execute(
+                "UPDATE items SET status='pending' WHERE status='downloading'")
+            self.conn.commit()
+            return cur.rowcount
+
     def retry_failed(self) -> int:
         with self.lock:
             cur = self.conn.execute("UPDATE items SET status='pending', error='', retries=0 WHERE status='failed'")
@@ -1382,6 +1434,10 @@ class DownloadEngine:
         self.stop_event.clear()
         self.pause_event.clear()
         self._running = True
+        # 上次软件被强关/断电时可能留下卡在 downloading 的任务，放回队列（断点保留）
+        rescued = self.db.reset_downloading()
+        if rescued:
+            self.log(f"[恢复] 有 {rescued} 个上次未完成的任务重新进入队列（断点续传，不会重头下载）")
         n = max(1, min(32, int(self.cfg.get("concurrency", 8))))
         self.log(f"启动 {n} 个下载线程"
                  + (f"，同时最多 {self._limiter.limit} 路（百度并发限制，稳定后自动提速）"

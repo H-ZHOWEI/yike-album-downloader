@@ -19,7 +19,7 @@ import httpx
 
 from core import APP_DIR, append_log, load_config, human_size
 
-LOCAL_VERSION = "1.2.9"
+LOCAL_VERSION = "1.3.0"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36"
 
 # 额外加速镜像：与旧配置里保存的镜像合并使用（不改写用户配置文件）。
