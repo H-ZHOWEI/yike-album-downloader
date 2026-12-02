@@ -894,7 +894,8 @@ class Database:
                     path=excluded.path, name=excluded.name, size=excluded.size, md5=excluded.md5,
                     date_text=excluded.date_text, shoot_time=excluded.shoot_time,
                     media_type=excluded.media_type, ext=excluded.ext,
-                    status=CASE WHEN items.status IN ('done','downloading') AND items.bytes_done>0
+                    status=CASE WHEN items.status='archived' THEN 'archived'
+                                WHEN items.status IN ('done','downloading') AND items.bytes_done>0
                                 THEN items.status ELSE 'pending' END,
                     updated_at=excluded.updated_at
             """, rows)

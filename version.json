@@ -1,9 +1,9 @@
 {
-  "version": "1.2.4",
+  "version": "1.2.5",
   "download_url": "dist/YikeAlbumDownloader.exe",
-  "notes": "网盘下载断连自动退避重试并全局降速，原始错误写日志；失败统计只在最终放弃时记录。",
-  "sha256": "ab8d786adcd393546736d212c5f9220a449d64ed794cdb9f8fec11182c9de2fd",
-  "size": 79024549,
+  "notes": "修复归档后刷新清单会把已备份文件重置为待下载、导致重复下载的隐患；归档状态永久保留。",
+  "sha256": "b5d9b3dd6980dfd8a169102f60aba52cb2177ebccdc2b98e0a2abd7301ecfb91",
+  "size": 79024430,
   "pub_date": "2026-12-02",
   "mandatory": false
 }

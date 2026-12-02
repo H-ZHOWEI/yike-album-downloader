@@ -139,6 +139,11 @@ def test_batch_and_archive(tmp: Path):
     assert db.archive_done(info["batch_id"]) == 1
     assert db.stats().get("archived") == 1
     assert db.preview_batch(filters)["count"] == 1
+    # 刷新完整清单后，已备份走的文件不能被重置回待下载（否则会被重复下载）
+    db.upsert_items(items)
+    assert db.all_items()[0]["status"] == "archived"
+    assert db.stats().get("archived") == 1
+    assert db.preview_batch(filters)["count"] == 1
     db.close()
     print("[OK] 分批筛选与备份归档")
 
