@@ -1,9 +1,9 @@
 {
-  "version": "1.2.5",
+  "version": "1.2.6",
   "download_url": "dist/YikeAlbumDownloader.exe",
-  "notes": "修复归档后刷新清单会把已备份文件重置为待下载、导致重复下载的隐患；归档状态永久保留。",
-  "sha256": "b5d9b3dd6980dfd8a169102f60aba52cb2177ebccdc2b98e0a2abd7301ecfb91",
-  "size": 79024430,
+  "notes": "修复网盘下载反复重试却下不动：自动从 2 路起步、被百度掐断时自动降并发，稳定后逐步提速。",
+  "sha256": "e94b4b03d1866fed61e9377a457c5f983ec2e0fda33779baee8af97c8cbae4d5",
+  "size": 79028371,
   "pub_date": "2026-12-02",
   "mandatory": false
 }

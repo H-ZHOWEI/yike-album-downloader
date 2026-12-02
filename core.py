@@ -1170,6 +1170,47 @@ class EngineStats:
     active: int = 0
 
 
+class AdaptiveLimiter:
+    """动态并发闸门：百度掐断连接时自动收窄，连续成功后再慢慢放宽。"""
+    def __init__(self, limit: int):
+        self._cond = threading.Condition()
+        self._limit = max(1, int(limit))
+        self._active = 0
+        self._successes = 0
+
+    def acquire(self) -> None:
+        with self._cond:
+            while self._active >= self._limit:
+                self._cond.wait(timeout=0.5)
+            self._active += 1
+
+    def release(self) -> None:
+        with self._cond:
+            self._active = max(0, self._active - 1)
+            self._cond.notify_all()
+
+    def reduce(self) -> int:
+        with self._cond:
+            self._limit = max(1, self._limit - 1)
+            self._successes = 0
+            self._cond.notify_all()
+            return self._limit
+
+    def note_success(self, ceiling: int) -> int:
+        with self._cond:
+            self._successes += 1
+            if self._successes >= 30 and self._limit < ceiling:
+                self._limit += 1
+                self._successes = 0
+                self._cond.notify_all()
+            return self._limit
+
+    @property
+    def limit(self) -> int:
+        with self._cond:
+            return self._limit
+
+
 class DownloadEngine:
     def __init__(
         self,
@@ -1198,6 +1239,11 @@ class DownloadEngine:
         # 网络不稳定时全局降速：所有线程在开始下一个文件前一起等一小会儿
         self.network_cooldown_until = 0.0
         self._net_warned = False
+        # 百度非会员对同时下载的连接数有硬限制：实测 8 并发约 75% 连接被直接掐断
+        # （received 0 bytes），2 并发全部成功。网盘走动态闸门，保守起步、逐步提速。
+        self._limiter_ceiling = max(1, int(cfg.get("concurrency", 8)))
+        self._limiter = (AdaptiveLimiter(min(2, self._limiter_ceiling))
+                         if source == "netdisk" else None)
 
     @staticmethod
     def _is_transient_error(exc: Exception) -> bool:
@@ -1212,6 +1258,16 @@ class DownloadEngine:
             "connect", "timeout", "disconnect", "protocol", "readerror",
             "writeerror", "decoding", "network", "remote", "eof",
         ))
+
+    @staticmethod
+    def _is_capacity_rejected(exc: Exception) -> bool:
+        """服务器接受连接后一个字节都不返回就关闭：百度限制并发连接数的典型表现。"""
+        name = type(exc).__name__.lower()
+        text = str(exc).lower()
+        if "remote" not in name and "protocol" not in name:
+            return False
+        return "received 0 bytes" in text or (
+            "peer closed" in text and "complete message" in text)
 
     def log(self, msg: str) -> None:
         if self.log_cb:
@@ -1239,10 +1295,12 @@ class DownloadEngine:
         self.pause_event.clear()
         self._running = True
         n = max(1, min(32, int(self.cfg.get("concurrency", 8))))
-        self.log(f"启动 {n} 个下载线程")
+        self.log(f"启动 {n} 个下载线程"
+                 + (f"，同时最多 {self._limiter.limit} 路（百度并发限制，稳定后自动提速）"
+                    if self._limiter else ""))
         if self.source == "netdisk":
             self.log("提示：百度网盘非会员单连接通常只有 40～60 KB/s，几十 GB 可能要下几天；"
-                     "并发建议 4～8，遇到限流会自动降速重试。")
+                     "已启用并发保护，从 2 路起步，连接被掐断时自动降路数，稳定后逐步提速。")
         if self.batch_id:
             self.log(f"分批模式：只下载批次 {self.batch_id} 中的文件")
         for i in range(n):
@@ -1251,8 +1309,11 @@ class DownloadEngine:
             self._threads.append(t)
 
     def wait(self, timeout: Optional[float] = None) -> None:
+        # 用统一的截止时间，避免 N 个卡住的线程各自等 timeout 导致总时长翻倍
+        deadline = (time.time() + timeout) if timeout else None
         for t in self._threads:
-            t.join(timeout)
+            remaining = max(0.0, deadline - time.time()) if deadline else None
+            t.join(remaining)
         self._running = False
         with self.lock:
             self.stats.active = 0
@@ -1317,7 +1378,10 @@ class DownloadEngine:
         # 断连/限流属于临时错误，额外多试几次；登录失效、需要会员等业务错误不重试
         max_attempts = retries + 2
         last_error = "未知错误"
-        for attempt in range(1, max_attempts + 1):
+        rejected_seen = False
+        for attempt in range(1, max_attempts + 7):
+            if rejected_seen and attempt >= max_attempts + 5:
+                break
             if self.stop_event.is_set():
                 raise StopRequested("用户停止")
             while self.pause_event.is_set() and not self.stop_event.is_set():
@@ -1340,32 +1404,40 @@ class DownloadEngine:
                     dest.unlink(missing_ok=True)
                     existing = 0
 
-                self.log(f"[下载] {rel}")
-                with client.stream("GET", dlink, headers=headers,
-                                   timeout=httpx.Timeout(int(self.cfg.get("timeout", 180)), connect=30)) as resp:
-                    # PCS 通道出错时返回 200 + JSON（而不是文件流），提前识别给出中文提示
-                    if self.source == "netdisk" and resp.status_code == 200 \
-                            and "json" in (resp.headers.get("content-type") or "").lower():
-                        netdisk_raise_stream_error(resp.read())
-                    if resp.status_code == 416:
-                        # 服务端不支持该 Range，从头下载
-                        dest.unlink(missing_ok=True)
-                        existing = 0
-                        start = 0
-                        mode = "wb"
-                        headers = {}
-                        with client.stream("GET", dlink, timeout=int(self.cfg.get("timeout", 180))) as resp2:
-                            resp2.raise_for_status()
-                            start = self._write_stream(resp2, dest, mode, start, fsid, expected, rel)
-                    else:
-                        if existing and resp.status_code == 206:
-                            mode = "ab"
-                        elif existing and resp.status_code == 200:
+                limiter = self._limiter
+                if limiter:
+                    limiter.acquire()
+                try:
+                    self.log(f"[下载] {rel}"
+                             + (f"（并发 {limiter.limit}）" if limiter else ""))
+                    with client.stream("GET", dlink, headers=headers,
+                                       timeout=httpx.Timeout(int(self.cfg.get("timeout", 180)), connect=30)) as resp:
+                        # PCS 通道出错时返回 200 + JSON（而不是文件流），提前识别给出中文提示
+                        if self.source == "netdisk" and resp.status_code == 200 \
+                                and "json" in (resp.headers.get("content-type") or "").lower():
+                            netdisk_raise_stream_error(resp.read())
+                        if resp.status_code == 416:
+                            # 服务端不支持该 Range，从头下载
                             dest.unlink(missing_ok=True)
-                            mode = "wb"
+                            existing = 0
                             start = 0
-                        resp.raise_for_status()
-                        start = self._write_stream(resp, dest, mode, start, fsid, expected, rel)
+                            mode = "wb"
+                            headers = {}
+                            with client.stream("GET", dlink, timeout=int(self.cfg.get("timeout", 180))) as resp2:
+                                resp2.raise_for_status()
+                                start = self._write_stream(resp2, dest, mode, start, fsid, expected, rel)
+                        else:
+                            if existing and resp.status_code == 206:
+                                mode = "ab"
+                            elif existing and resp.status_code == 200:
+                                dest.unlink(missing_ok=True)
+                                mode = "wb"
+                                start = 0
+                            resp.raise_for_status()
+                            start = self._write_stream(resp, dest, mode, start, fsid, expected, rel)
+                finally:
+                    if limiter:
+                        limiter.release()
 
                 actual = dest.stat().st_size if dest.exists() else 0
                 if expected and actual != expected:
@@ -1377,6 +1449,8 @@ class DownloadEngine:
                 self.db.mark_done(fsid, rel, actual)
                 with self.lock:
                     self.stats.bytes_done += actual
+                if self._limiter:
+                    self._limiter.note_success(self._limiter_ceiling)
                 self.log(f"[完成] {rel}")
                 return True
             except StopRequested:
@@ -1390,7 +1464,21 @@ class DownloadEngine:
                 raw = f"{type(exc).__name__}: {exc}"
                 append_log(f"[下载原始错误] {rel} 第 {attempt} 次：{raw[:500]}")
                 transient = self._is_transient_error(exc)
-                if transient:
+                rejected = self._is_capacity_rejected(exc)
+                if rejected and self._limiter:
+                    rejected_seen = True
+                    new_limit = self._limiter.reduce()
+                    last_error = f"百度限制了同时下载的连接数，已自动降到 {new_limit} 路"
+                    delay = 15 + random.uniform(0, 10)
+                    with self.lock:
+                        self.network_cooldown_until = max(
+                            self.network_cooldown_until, time.time() + 12)
+                        first_warning = not self._net_warned
+                        self._net_warned = True
+                    if first_warning:
+                        self.log("检测到百度掐断并发连接，已自动减少同时下载数量。"
+                                 "速度会慢一些，但能正常下载完成。")
+                elif transient:
                     last_error = "连接不稳定，已自动降速重试（百度非会员下载常被限流）"
                     delay = min(3 * (2 ** (attempt - 1)), 30) + random.uniform(0, 2)
                     with self.lock:
@@ -1404,7 +1492,7 @@ class DownloadEngine:
                 else:
                     last_error = self._friendly_error(exc)
                     delay = min(2 * attempt, 8)
-                if attempt >= max_attempts:
+                if attempt >= (max_attempts + 5 if rejected_seen else max_attempts):
                     self.db.mark_failed(fsid, last_error, self._current_size(dest), attempt)
                     self.log(f"[放弃] {rel}：{last_error}")
                     return False

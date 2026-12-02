@@ -233,6 +233,26 @@ def test_transient_errors():
     print("[OK] 临时网络错误分类")
 
 
+def test_adaptive_limiter():
+    """百度掐断并发连接时的自动降路数与恢复。"""
+    lim = core.AdaptiveLimiter(8)
+    assert lim.limit == 8
+    lim.acquire(); lim.acquire()
+    assert lim.reduce() == 7
+    assert lim.reduce() == 6
+    lim.release(); lim.release()
+    for _ in range(30):
+        lim.acquire(); lim.release(); lim.note_success(8)
+    assert lim.limit == 7
+
+    assert core.DownloadEngine._is_capacity_rejected(httpx.RemoteProtocolError(
+        "peer closed connection without sending complete message body "
+        "(received 0 bytes, expected 1024)"))
+    assert not core.DownloadEngine._is_capacity_rejected(httpx.ReadTimeout("timeout"))
+    assert not core.DownloadEngine._is_capacity_rejected(core.VipRequired("vip"))
+    print("[OK] 并发闸门与掐断识别")
+
+
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="yike-selftest-"))
     try:
@@ -242,6 +262,7 @@ def main():
         test_download_and_resume(tmp)
         test_vip_error(tmp)
         test_transient_errors()
+        test_adaptive_limiter()
         print("全部自测通过")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
