@@ -11,6 +11,7 @@ import threading
 from pathlib import Path
 
 import core
+import httpx
 
 
 class RangeHandler(http.server.BaseHTTPRequestHandler):
@@ -217,6 +218,16 @@ def test_vip_error(tmp: Path):
     print("[OK] 会员错误提示")
 
 
+def test_transient_errors():
+    assert core.DownloadEngine._is_transient_error(httpx.ConnectError("boom"))
+    assert core.DownloadEngine._is_transient_error(httpx.ReadTimeout("timeout"))
+    assert core.DownloadEngine._is_transient_error(Exception("disconnected"))
+    assert not core.DownloadEngine._is_transient_error(core.VipRequired("vip"))
+    assert not core.DownloadEngine._is_transient_error(core.LoginRequired("login"))
+    assert not core.DownloadEngine._is_transient_error(core.ApiError(50007, "vip"))
+    print("[OK] 临时网络错误分类")
+
+
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="yike-selftest-"))
     try:
@@ -225,6 +236,7 @@ def main():
         test_batch_and_archive(tmp)
         test_download_and_resume(tmp)
         test_vip_error(tmp)
+        test_transient_errors()
         print("全部自测通过")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

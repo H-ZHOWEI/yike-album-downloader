@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import re
 import sqlite3
 import threading
@@ -1193,6 +1194,23 @@ class DownloadEngine:
         self._threads: list[threading.Thread] = []
         self._running = False
         self._last_persist = 0.0
+        # 网络不稳定时全局降速：所有线程在开始下一个文件前一起等一小会儿
+        self.network_cooldown_until = 0.0
+        self._net_warned = False
+
+    @staticmethod
+    def _is_transient_error(exc: Exception) -> bool:
+        """判断是不是可以等一会儿再试的网络类错误（百度限速/断连很常见）。"""
+        name = type(exc).__name__.lower()
+        text = str(exc).lower()
+        if "loginrequired" in name or "viprequired" in name or "stoprequested" in name:
+            return False
+        if "sizemismatch" in name or "apierror" in name:
+            return False
+        return any(k in name or k in text for k in (
+            "connect", "timeout", "disconnect", "protocol", "readerror",
+            "writeerror", "decoding", "network", "remote", "eof",
+        ))
 
     def log(self, msg: str) -> None:
         if self.log_cb:
@@ -1221,6 +1239,9 @@ class DownloadEngine:
         self._running = True
         n = max(1, min(32, int(self.cfg.get("concurrency", 8))))
         self.log(f"启动 {n} 个下载线程")
+        if self.source == "netdisk":
+            self.log("提示：百度网盘非会员单连接通常只有 40～60 KB/s，几十 GB 可能要下几天；"
+                     "并发建议 4～8，遇到限流会自动降速重试。")
         if self.batch_id:
             self.log(f"分批模式：只下载批次 {self.batch_id} 中的文件")
         for i in range(n):
@@ -1248,6 +1269,8 @@ class DownloadEngine:
             while not self.stop_event.is_set():
                 while self.pause_event.is_set() and not self.stop_event.is_set():
                     time.sleep(0.2)
+                while time.time() < self.network_cooldown_until and not self.stop_event.is_set():
+                    time.sleep(0.3)
                 if self.stop_event.is_set():
                     break
                 item = self.db.claim_next(self.batch_id or None)
@@ -1290,8 +1313,10 @@ class DownloadEngine:
             dest.unlink(missing_ok=True)
 
         retries = int(self.cfg.get("retries", 3))
+        # 断连/限流属于临时错误，额外多试几次；登录失效、需要会员等业务错误不重试
+        max_attempts = retries + 2
         last_error = "未知错误"
-        for attempt in range(1, retries + 1):
+        for attempt in range(1, max_attempts + 1):
             if self.stop_event.is_set():
                 raise StopRequested("用户停止")
             while self.pause_event.is_set() and not self.stop_event.is_set():
@@ -1314,7 +1339,7 @@ class DownloadEngine:
                     dest.unlink(missing_ok=True)
                     existing = 0
 
-                self.log(f"[下载] {rel}（线程{idx}{'，第' + str(attempt) + '次尝试' if attempt > 1 else ''}）")
+                self.log(f"[下载] {rel}")
                 with client.stream("GET", dlink, headers=headers,
                                    timeout=httpx.Timeout(int(self.cfg.get("timeout", 180)), connect=30)) as resp:
                     # PCS 通道出错时返回 200 + JSON（而不是文件流），提前识别给出中文提示
@@ -1361,15 +1386,31 @@ class DownloadEngine:
                 self.log(f"[失败] {rel}：{last_error}")
                 return False
             except Exception as exc:
-                last_error = self._friendly_error(exc)
-                self.db.mark_failed(fsid, last_error, self._current_size(dest), attempt)
-                self.log(f"[失败] {rel}：{last_error}")
-                if attempt < retries:
-                    time.sleep(min(2 * attempt, 8))
+                raw = f"{type(exc).__name__}: {exc}"
+                append_log(f"[下载原始错误] {rel} 第 {attempt} 次：{raw[:500]}")
+                transient = self._is_transient_error(exc)
+                if transient:
+                    last_error = "连接不稳定，已自动降速重试（百度非会员下载常被限流）"
+                    delay = min(3 * (2 ** (attempt - 1)), 30) + random.uniform(0, 2)
+                    with self.lock:
+                        self.network_cooldown_until = max(
+                            self.network_cooldown_until, time.time() + min(delay, 10))
+                        first_warning = not self._net_warned
+                        self._net_warned = True
+                    if first_warning:
+                        self.log("检测到连接不稳定，已自动降低请求频率、延长重试间隔。"
+                                 "百度非会员单连接通常只有几十 KB/s，属正常限速。")
+                else:
+                    last_error = self._friendly_error(exc)
+                    delay = min(2 * attempt, 8)
+                if attempt >= max_attempts:
+                    self.db.mark_failed(fsid, last_error, self._current_size(dest), attempt)
+                    self.log(f"[放弃] {rel}：{last_error}")
+                    return False
+                self.log(f"[重试] {rel}：{last_error}，{delay:.0f} 秒后第 {attempt + 1} 次")
+                time.sleep(delay)
                 if self.stop_event.is_set():
                     raise StopRequested("用户停止")
-        self.db.mark_failed(fsid, last_error, self._current_size(dest), retries)
-        self.log(f"[放弃] {rel}：{last_error}")
         return False
 
     def _write_stream(self, resp, dest: Path, mode: str, start: int, fsid: str,
@@ -1409,8 +1450,10 @@ class DownloadEngine:
             return "需要会员才能下载该文件（errno=50007）"
         if "timed out" in text.lower() or "timeout" in text.lower():
             return "网络超时，请稍后重试"
+        if "decoding" in text.lower() or "protocol" in text.lower():
+            return "下载数据异常（可能被百度限流），已自动重试"
         if "connect" in text.lower():
-            return "连接失败，请检查网络"
+            return "连接中断（可能被百度限流），已自动降速重试"
         if "403" in text:
             return "下载链接已过期或没有权限"
         return text[:200] or exc.__class__.__name__

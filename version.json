@@ -1,9 +1,9 @@
 {
-  "version": "1.2.3",
+  "version": "1.2.4",
   "download_url": "dist/YikeAlbumDownloader.exe",
-  "notes": "新增网盘目录浏览器（点“浏览…”直接选文件夹），路径自动解码规范化，errno=-9 改为中文提示并可重选目录。",
-  "sha256": "dd3c1abd7b191df89d3e55a553ff876662719cb43eea50bb0188dc5647ab240b",
-  "size": 79023135,
+  "notes": "网盘下载断连自动退避重试并全局降速，原始错误写日志；失败统计只在最终放弃时记录。",
+  "sha256": "ab8d786adcd393546736d212c5f9220a449d64ed794cdb9f8fec11182c9de2fd",
+  "size": 79024549,
   "pub_date": "2026-12-02",
   "mandatory": false
 }
