@@ -1,0 +1,20 @@
+{
+  "name": "一刻相册批量下载器",
+  "description": "批量下载一刻相册照片，游标分页突破网页版 100 张限制，支持断点续传、失败重试与下载后自动关机。",
+  "version": "1.3.0",
+  "platforms": [
+    "pc"
+  ],
+  "category": "下载工具",
+  "icon": "📷",
+  "color": "#4F7CFF",
+  "tags": [
+    "一刻相册",
+    "批量下载",
+    "断点续传"
+  ],
+  "homepage": "https://github.com/H-ZHOWEI/yike-album-downloader",
+  "fallback": {
+    "pc": "dist/YikeAlbumDownloader.exe"
+  }
+}
