@@ -24,6 +24,8 @@ import httpx
 
 API_BASE = "https://photo.baidu.com"
 LIST_ENDPOINT = "/youai/file/v1/list"
+ALBUM_LIST_ENDPOINT = "/youai/album/v1/list"
+ALBUM_FILES_ENDPOINT = "/youai/album/v1/listfile"
 DOWNLOAD_ENDPOINT = "/youai/file/v2/download"
 HOME_URL = "https://photo.baidu.com/photo/web/home"
 
@@ -625,6 +627,158 @@ def fetch_manifest(
                 time.sleep(delay)
         db.skip_others(seen)
         return ManifestResult(total=len(seen), pages=page, photos=photos, videos=videos, total_size=total_size)
+    finally:
+        client.close()
+
+
+def _raise_manifest_errno(errno: int) -> None:
+    """清单/相册接口的统一错误翻译。"""
+    if errno in (-1, -6, 31034, 211, 220):
+        raise LoginRequired(f"登录状态已失效（errno={errno}），请点“清除登录”后重新扫码，"
+                            "或用手动粘贴 Cookie")
+    raise ApiError(errno, f"接口返回错误码 errno={errno}")
+
+
+def _stored_bdstoken() -> str:
+    try:
+        data = json.loads(COOKIE_FILE.read_text(encoding="utf-8"))
+        return str(data.get("bdstoken") or "")
+    except Exception:
+        return ""
+
+
+def list_albums(cookies: dict, page_cb: Optional[Callable[[int, int], None]] = None,
+                stop_event: Optional[threading.Event] = None) -> list[dict]:
+    """读取一刻相册的相册列表（只读）。返回 album_id / tid / title / amount。"""
+    if not cookies:
+        raise LoginRequired("请先扫码登录一刻相册")
+    client = make_client(cookies)
+    albums: list[dict] = []
+    seen: set[str] = set()
+    cursor = ""
+    page = 0
+    headers = {"X-Requested-With": "XMLHttpRequest", "Referer": HOME_URL}
+    try:
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                raise StopRequested("已停止读取相册列表")
+            params = {"clienttype": "70", "limit": "1000", "need_amount": "1",
+                      "need_member": "1", "field": "mtime"}
+            token = _stored_bdstoken()
+            if token:
+                params["bdstoken"] = token
+            if cursor:
+                params["cursor"] = cursor
+            resp = client.get(API_BASE + ALBUM_LIST_ENDPOINT, params=params,
+                              headers=headers, timeout=30)
+            try:
+                data = resp.json()
+            except Exception as exc:
+                raise ApiError(-1, f"相册列表接口返回了非 JSON 内容：{exc}") from exc
+            errno = int(data.get("errno", -1))
+            if errno != 0:
+                _raise_manifest_errno(errno)
+            for item in (data.get("list") or []):
+                aid = str(item.get("album_id") or "")
+                if not aid or aid in seen:
+                    continue
+                seen.add(aid)
+                try:
+                    amount = int(item.get("amount") or 0)
+                except Exception:
+                    amount = 0
+                albums.append({
+                    "album_id": aid,
+                    "tid": str(item.get("tid") or ""),
+                    "title": str(item.get("title") or f"相册 {aid}"),
+                    "amount": amount,
+                })
+            page += 1
+            if page_cb:
+                page_cb(page, len(albums))
+            if int(data.get("has_more") or 0) != 1:
+                break
+            next_cursor = str(data.get("cursor") or "")
+            if not next_cursor or next_cursor == cursor:
+                break
+            cursor = next_cursor
+            time.sleep(0.15)
+        return albums
+    finally:
+        client.close()
+
+
+def fetch_album_manifest(cookies: dict, db: "Database", album_id: str,
+                         scope: str = "全部", delay: float = 0.15,
+                         page_cb: Optional[Callable[[int, int, int], None]] = None,
+                         stop_event: Optional[threading.Event] = None) -> ManifestResult:
+    """只拉取指定相册里的文件（cursor 分页），字段与全部照片清单一致。"""
+    if not cookies:
+        raise LoginRequired("请先扫码登录一刻相册")
+    if not album_id:
+        raise YikeError("请先选择要下载的相册")
+    client = make_client(cookies)
+    cursor = ""
+    page = 0
+    seen: set[str] = set()
+    photos = videos = 0
+    total_size = 0
+    headers = {"X-Requested-With": "XMLHttpRequest", "Referer": HOME_URL}
+    try:
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                raise StopRequested("已停止获取相册清单")
+            params = {"clienttype": "70"}
+            token = _stored_bdstoken()
+            if token:
+                params["bdstoken"] = token
+            resp = client.post(API_BASE + ALBUM_FILES_ENDPOINT,
+                               params=params,
+                               data={"cursor": cursor, "album_id": str(album_id)},
+                               headers=headers, timeout=30)
+            try:
+                data = resp.json()
+            except Exception as exc:
+                raise ApiError(-1, f"相册文件接口返回了非 JSON 内容：{exc}") from exc
+            errno = int(data.get("errno", -1))
+            if errno != 0:
+                _raise_manifest_errno(errno)
+            batch = []
+            for item in (data.get("list") or []):
+                fsid = str(item.get("fsid", ""))
+                if not fsid or fsid in seen:
+                    continue
+                seen.add(fsid)
+                media = media_type(item)
+                if scope == "仅照片" and media == "video":
+                    continue
+                if scope == "仅视频" and media != "video":
+                    continue
+                if media == "video":
+                    videos += 1
+                else:
+                    photos += 1
+                try:
+                    total_size += int(item.get("size") or 0)
+                except Exception:
+                    pass
+                batch.append(normalize_item(item, media))
+            if batch:
+                db.upsert_items(batch)
+            page += 1
+            if page_cb:
+                page_cb(page, len(seen), len(batch))
+            if int(data.get("has_more") or 0) != 1:
+                break
+            next_cursor = str(data.get("cursor") or "")
+            if not next_cursor or next_cursor == cursor:
+                break
+            cursor = next_cursor
+            if delay:
+                time.sleep(delay)
+        db.skip_others(seen)
+        return ManifestResult(total=len(seen), pages=page, photos=photos,
+                              videos=videos, total_size=total_size)
     finally:
         client.close()
 

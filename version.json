@@ -1,9 +1,9 @@
 {
-  "version": "1.3.0",
+  "version": "1.4.0",
   "download_url": "dist/YikeAlbumDownloader.exe",
-  "notes": "新增下载完成后自动关机（60 秒可取消）、下载期间阻止电脑睡眠（锁屏黑屏不影响）、断点续传恢复与启动进度提示。",
-  "sha256": "eacc3eb1eaf7aefbe2326a4121cf5330b5dad2534728f965999314b7ed6eb78b",
-  "size": 79036376,
-  "pub_date": "2026-12-02",
+  "notes": "一刻相册新增指定相册下载：自动列出相册、选一个只下它；每个相册独立任务库，互不干扰。",
+  "sha256": "babc310aed778932a90b4d35d54ae35e3912562f63f0da5ed7a3d05d03c533b0",
+  "size": 79043027,
+  "pub_date": "2026-12-04",
   "mandatory": false
 }

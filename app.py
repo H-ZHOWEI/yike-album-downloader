@@ -43,6 +43,8 @@ class App:
         # 两个来源各自独立任务库，避免清单跳过逻辑互相污染
         self.db_yike = Database()
         self.db_netdisk = Database(core.APP_DIR / "tasks_netdisk.db")
+        self.db_albums: dict[str, Database] = {}
+        self.album_map: dict[str, dict] = {}
         self.db = self.db_yike
         self.engine: DownloadEngine | None = None
         self.manifest_stop = threading.Event()
@@ -154,6 +156,20 @@ class App:
         self.btn_browse_netdisk.grid(row=3, column=4, sticky="w", pady=(8, 0), padx=(0, 4))
         ttk.Label(cfgf, text="点“浏览…”直接选文件夹，或粘贴网盘路径",
                   foreground="#666").grid(row=3, column=5, sticky="w", pady=(8, 0))
+
+        # 指定相册（仅一刻相册来源使用）
+        self.lbl_album = ttk.Label(cfgf, text="指定相册：")
+        self.lbl_album.grid(row=4, column=0, sticky="w", pady=(8, 0))
+        self.var_album = tk.StringVar(value="全部照片（默认）")
+        self.cmb_album = ttk.Combobox(cfgf, textvariable=self.var_album, state="readonly", width=30,
+                                      values=["全部照片（默认）"])
+        self.cmb_album.grid(row=4, column=1, sticky="w", pady=(8, 0), padx=4)
+        self.cmb_album.bind("<<ComboboxSelected>>", lambda _e: self.on_select_album())
+        self.btn_refresh_albums = ttk.Button(cfgf, text="刷新相册列表", command=self.on_refresh_albums, width=14)
+        self.btn_refresh_albums.grid(row=4, column=2, sticky="w", pady=(8, 0), padx=4)
+        self.var_album_hint = tk.StringVar(value="默认下载全部照片；选相册后只下载该相册")
+        ttk.Label(cfgf, textvariable=self.var_album_hint, foreground="#666").grid(
+            row=4, column=3, columnspan=3, sticky="w", pady=(8, 0))
         cfgf.columnconfigure(1, weight=1)
 
         # 操作区
@@ -249,6 +265,10 @@ class App:
         self.var_max_gb.set(float(self.cfg.get("batch_max_gb", 0) or 0))
         self.var_source.set(self.cfg.get("source", "一刻相册"))
         self.var_netdisk_dir.set(self.cfg.get("netdisk_dir", "/"))
+        saved_album_id = str(self.cfg.get("yike_album_id", "") or "")
+        if saved_album_id:
+            self.var_album.set(str(self.cfg.get("yike_album_title", "") or f"相册 {saved_album_id}"))
+            self.var_album_hint.set(f"已选相册（ID {saved_album_id}），点“获取完整清单”只下载它")
         self._apply_source(silent=True)
         self._refresh_login_status()
         self._user_stopped = False
@@ -269,6 +289,8 @@ class App:
             "batch_max_gb": float(self.var_max_gb.get() or 0),
             "source": self.var_source.get(),
             "netdisk_dir": self.var_netdisk_dir.get().strip() or "/",
+            "yike_album_id": str(self.cfg.get("yike_album_id", "") or ""),
+            "yike_album_title": str(self.cfg.get("yike_album_title", "") or ""),
         })
         core.save_config(self.cfg)
         if self.engine:
@@ -369,6 +391,8 @@ class App:
                 core.browser_login(lambda m: self._ui(self.log, m), target=target)
                 self._ui(self._refresh_login_status)
                 self._ui(self.log, f"{site}登录成功，Cookie 已保存。", "ok")
+                if target == "yike":
+                    self._ui(self.on_refresh_albums, True)
             except Exception as exc:
                 detail = traceback.format_exc()
                 core.append_log(f"{site}登录失败：{exc}\n{detail}")
@@ -503,6 +527,85 @@ class App:
             self.var_dir.set(d)
             self.on_save_config()
 
+    def _bind_album_db(self) -> None:
+        """按来源/相册切换任务库：每个相册一个独立任务库，互不干扰。"""
+        if self._is_netdisk():
+            self.db = self.db_netdisk
+            return
+        aid = str(self.cfg.get("yike_album_id", "") or "")
+        if aid:
+            if aid not in self.db_albums:
+                self.db_albums[aid] = Database(core.APP_DIR / f"tasks_album_{aid}.db")
+            self.db = self.db_albums[aid]
+        else:
+            self.db = self.db_yike
+
+    def on_select_album(self) -> None:
+        disp = self.var_album.get()
+        alb = self.album_map.get(disp)
+        if self.engine and self.engine._running:
+            self.var_album.set(str(self.cfg.get("yike_album_title", "") or "全部照片（默认）"))
+            messagebox.showwarning("下载中", "请先停止下载再切换相册。")
+            return
+        self.cfg["yike_album_id"] = alb["album_id"] if alb else ""
+        self.cfg["yike_album_title"] = alb["title"] if alb else ""
+        self.on_save_config()
+        self._bind_album_db()
+        self.var_album_hint.set(
+            f"已选《{alb['title']}》，点“获取完整清单”只下载这个相册" if alb
+            else "默认下载全部照片；选相册后只下载该相册")
+        self._refresh_stats()
+        self.log("已切换为：" + disp)
+
+    def on_refresh_albums(self, silent: bool = False) -> None:
+        cookies = core.load_cookie_dict("photo.baidu.com")
+        if not cookies:
+            if not silent:
+                messagebox.showwarning("未登录", "请先登录一刻相册，再刷新相册列表。")
+            return
+        if not silent:
+            self.log("正在读取相册列表……")
+        self.btn_refresh_albums.configure(state="disabled")
+
+        def work():
+            try:
+                albums = core.list_albums(
+                    cookies,
+                    page_cb=lambda p, n: self._ui(
+                        self.var_album_hint.set, f"正在读取相册列表…第 {p} 页，已发现 {n} 个"))
+
+                def done():
+                    self.album_map = {"全部照片（默认）": {"album_id": "", "title": "全部照片（默认）"}}
+                    for a in albums:
+                        disp = f"{a['title']}（{a['amount']} 项）"
+                        self.album_map[disp] = a
+                    values = list(self.album_map)
+                    self.cmb_album.configure(values=values)
+                    sel_id = str(self.cfg.get("yike_album_id", "") or "")
+                    match = next((d for d, a in self.album_map.items()
+                                  if a["album_id"] == sel_id), values[0])
+                    self.var_album.set(match)
+                    self._bind_album_db()
+                    self.var_album_hint.set(
+                        f"发现 {len(albums)} 个相册；选一个后点“获取完整清单”")
+                    self.btn_refresh_albums.configure(state="normal")
+                    self._refresh_stats()
+                    if not silent:
+                        self.log(f"相册列表已刷新：{len(albums)} 个相册。", "ok")
+
+                self._ui(done)
+            except Exception as exc:
+                def fail():
+                    self.btn_refresh_albums.configure(state="normal")
+                    self.log(f"读取相册列表失败：{exc}", "bad")
+                    if isinstance(exc, core.LoginRequired) and not silent:
+                        messagebox.showwarning("登录失效", "一刻相册登录已失效，请重新扫码登录。")
+                    elif not silent:
+                        messagebox.showerror("读取失败", str(exc))
+                self._ui(fail)
+
+        threading.Thread(target=work, daemon=True).start()
+
     def on_source_change(self) -> None:
         try:
             self._apply_source()
@@ -516,11 +619,14 @@ class App:
         if self.engine and self.engine._running:
             raise RuntimeError("engine-running")
         self._source_current = src
-        self.db = self.db_netdisk if is_netdisk else self.db_yike
+        self._bind_album_db()
         state = "normal" if is_netdisk else "disabled"
         self.lbl_netdisk_dir.configure(state=state, foreground="#000" if is_netdisk else "#999")
         self.ent_netdisk_dir.configure(state=state)
         self.btn_browse_netdisk.configure(state=state)
+        album_state = "disabled" if is_netdisk else "readonly"
+        self.cmb_album.configure(state=album_state)
+        self.btn_refresh_albums.configure(state="disabled" if is_netdisk else "normal")
         self.on_save_config()
         self._refresh_stats()
         self._refresh_login_status()
@@ -565,14 +671,26 @@ class App:
                     self._ui(self.log, f"网盘清单获取完成：{len(items)} 个文件，共 {human_size(total)}。", "ok")
                     self._ui(self._refresh_stats)
                     return
-                result = core.fetch_manifest(cookies, self.db, self.cfg.get("scope", "全部"),
-                                             float(self.cfg.get("request_delay", 0.15)),
-                                             page_cb=page_cb, stop_event=self.manifest_stop)
+                scope = self.cfg.get("scope", "全部")
+                delay = float(self.cfg.get("request_delay", 0.15))
                 self._ui(self.pb_manifest.stop)
                 self._ui(lambda: self.pb_manifest.configure(mode="determinate", maximum=100, value=100))
-                self._ui(self.var_manifest.set,
-                         f"{result.total} 项 / {result.pages} 页（照片 {result.photos}，视频 {result.videos}，共 {human_size(result.total_size)}）")
-                self._ui(self.log, f"清单获取完成：{result.total} 项，照片 {result.photos}，视频 {result.videos}，共 {human_size(result.total_size)}。", "ok")
+                album_id = str(self.cfg.get("yike_album_id", "") or "")
+                if album_id:
+                    result = core.fetch_album_manifest(
+                        cookies, self.db, album_id, scope, delay,
+                        page_cb=page_cb, stop_event=self.manifest_stop)
+                    title = str(self.cfg.get("yike_album_title", "") or album_id)
+                    self._ui(self.var_manifest.set,
+                             f"《{title}》：{result.total} 项 / {result.pages} 页"
+                             f"（照片 {result.photos}，视频 {result.videos}，共 {human_size(result.total_size)}）")
+                    self._ui(self.log, f"相册《{title}》清单完成：{result.total} 项，共 {human_size(result.total_size)}。", "ok")
+                else:
+                    result = core.fetch_manifest(cookies, self.db, scope, delay,
+                                                 page_cb=page_cb, stop_event=self.manifest_stop)
+                    self._ui(self.var_manifest.set,
+                             f"{result.total} 项 / {result.pages} 页（照片 {result.photos}，视频 {result.videos}，共 {human_size(result.total_size)}）")
+                    self._ui(self.log, f"清单获取完成：{result.total} 项，照片 {result.photos}，视频 {result.videos}，共 {human_size(result.total_size)}。", "ok")
                 self._ui(self._refresh_stats)
             except Exception as exc:
                 self._ui(self.pb_manifest.stop)

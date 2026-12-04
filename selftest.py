@@ -12,6 +12,7 @@ from pathlib import Path
 
 import core
 import httpx
+from unittest.mock import patch
 
 
 class RangeHandler(http.server.BaseHTTPRequestHandler):
@@ -273,6 +274,74 @@ def test_adaptive_limiter():
     print("[OK] 并发闸门与掐断识别")
 
 
+def test_album_manifest(tmp):
+    """指定相册：相册列表分页、相册内文件分页、范围过滤、独立任务库。"""
+    albums_page1 = {
+        "errno": 0, "has_more": 1, "cursor": "ac2",
+        "list": [{"album_id": "111", "tid": "t1", "title": "旅行", "amount": 3}],
+    }
+    albums_page2 = {
+        "errno": 0, "has_more": 0, "cursor": "",
+        "list": [{"album_id": "222", "tid": "t2", "title": "家人", "amount": 2}],
+    }
+    files_page1 = {
+        "errno": 0, "has_more": 1, "cursor": "fc2",
+        "list": [
+            {"fsid": "a1", "path": "/a1.jpg", "size": 10, "shoot_time": 1700000000},
+            {"fsid": "a2", "path": "/a2.mp4", "size": 20, "is_video": 1, "shoot_time": 1700000001},
+        ],
+    }
+    files_page2 = {
+        "errno": 0, "has_more": 0, "cursor": "",
+        "list": [{"fsid": "a3", "path": "/a3.jpg", "size": 30, "shoot_time": 1700000002}],
+    }
+
+    class Resp:
+        def __init__(self, data):
+            self._data = data
+
+        def json(self):
+            return self._data
+
+    class FakeClient:
+        def __init__(self):
+            self.album_calls = 0
+            self.file_calls = 0
+
+        def get(self, url, params=None, headers=None, timeout=None):
+            assert url.endswith(core.ALBUM_LIST_ENDPOINT)
+            assert params["clienttype"] == "70" and params["limit"] == "1000"
+            self.album_calls += 1
+            return Resp(albums_page1 if self.album_calls == 1 else albums_page2)
+
+        def post(self, url, params=None, data=None, headers=None, timeout=None):
+            assert url.endswith(core.ALBUM_FILES_ENDPOINT)
+            assert data["album_id"] == "111"
+            self.file_calls += 1
+            return Resp(files_page1 if self.file_calls == 1 else files_page2)
+
+        def close(self):
+            pass
+
+    fake = FakeClient()
+    with patch.object(core, "make_client", return_value=fake):
+        albums = core.list_albums({"BDUSS": "x"})
+        assert [a["album_id"] for a in albums] == ["111", "222"]
+        assert fake.album_calls == 2
+        db = core.Database(tmp / "album111.db")
+        db.upsert_items([{"fsid": "old", "path": "/old.jpg", "name": "old.jpg", "size": 1,
+                          "md5": "", "date_text": "", "shoot_time": 0,
+                          "media_type": "image", "ext": ".jpg", "rel_path": "old.jpg"}])
+        r = core.fetch_album_manifest({"BDUSS": "x"}, db, "111",
+                                      scope="仅照片", delay=0)
+        assert r.total == 3 and r.photos == 2 and r.videos == 0
+        assert fake.file_calls == 2
+        statuses = {i["fsid"]: i["status"] for i in db.all_items()}
+        assert statuses["a1"] == "pending" and statuses["old"] == "skipped"
+        db.close()
+    print("[OK] 指定相册清单与独立任务库")
+
+
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="yike-selftest-"))
     try:
@@ -284,6 +353,7 @@ def main():
         test_transient_errors()
         test_file_dates(tmp)
         test_adaptive_limiter()
+        test_album_manifest(tmp)
         print("全部自测通过")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
