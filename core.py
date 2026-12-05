@@ -662,8 +662,9 @@ def list_albums(cookies: dict, page_cb: Optional[Callable[[int, int], None]] = N
         while True:
             if stop_event is not None and stop_event.is_set():
                 raise StopRequested("已停止读取相册列表")
-            params = {"clienttype": "70", "limit": "1000", "need_amount": "1",
-                      "need_member": "1", "field": "mtime"}
+            # 实测：相册列表接口 limit 上限为 100，超过直接返回 errno=2
+            params = {"clienttype": "70", "limit": "100",
+                      "need_amount": "1", "need_member": "1"}
             token = _stored_bdstoken()
             if token:
                 params["bdstoken"] = token
@@ -683,8 +684,10 @@ def list_albums(cookies: dict, page_cb: Optional[Callable[[int, int], None]] = N
                 if not aid or aid in seen:
                     continue
                 seen.add(aid)
+                # 相册条目里数量字段实测叫 file_cnt（feed_cnt 为动态数）
                 try:
-                    amount = int(item.get("amount") or 0)
+                    amount = int(item.get("file_cnt") or item.get("feed_cnt")
+                                 or item.get("amount") or 0)
                 except Exception:
                     amount = 0
                 albums.append({
@@ -728,7 +731,7 @@ def fetch_album_manifest(cookies: dict, db: "Database", album_id: str,
         while True:
             if stop_event is not None and stop_event.is_set():
                 raise StopRequested("已停止获取相册清单")
-            params = {"clienttype": "70"}
+            params = {"clienttype": "70", "limit": "100"}
             token = _stored_bdstoken()
             if token:
                 params["bdstoken"] = token

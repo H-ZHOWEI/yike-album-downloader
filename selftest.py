@@ -310,7 +310,7 @@ def test_album_manifest(tmp):
 
         def get(self, url, params=None, headers=None, timeout=None):
             assert url.endswith(core.ALBUM_LIST_ENDPOINT)
-            assert params["clienttype"] == "70" and params["limit"] == "1000"
+            assert params["clienttype"] == "70" and params["limit"] == "100"
             self.album_calls += 1
             return Resp(albums_page1 if self.album_calls == 1 else albums_page2)
 
