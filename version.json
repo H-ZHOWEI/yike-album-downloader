@@ -1,9 +1,9 @@
 {
-  "version": "1.4.0",
+  "version": "1.4.1",
   "download_url": "dist/YikeAlbumDownloader.exe",
-  "notes": "一刻相册新增指定相册下载：自动列出相册、选一个只下它；每个相册独立任务库，互不干扰。",
-  "sha256": "babc310aed778932a90b4d35d54ae35e3912562f63f0da5ed7a3d05d03c533b0",
-  "size": 79043027,
-  "pub_date": "2026-12-04",
+  "notes": "修复相册列表一直加载不出来的问题（接口每页上限 100）；相册数量显示修正；大相册清单提速约 5 倍。",
+  "sha256": "356e3ca5dfe416367df4196fe632fea02090e874e7fcff807447d710fef7c517",
+  "size": 79040615,
+  "pub_date": "2026-12-05",
   "mandatory": false
 }
