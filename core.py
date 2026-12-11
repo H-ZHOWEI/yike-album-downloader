@@ -1409,6 +1409,248 @@ def read_exif_datetime(path: Path, scan_bytes: int = 4 * 1024 * 1024) -> int:
     return 0
 
 
+# -----------------------------------------------------------------------
+# 拍摄日期智能推断：EXIF 缺失/被改写时，从文件名、文件夹名、同组照片补全。
+# 文件名覆盖各种真实命名：IMG20231220093822 / IMG_20241127_205244 /
+# mmexport1730782346002(毫秒时间戳) / Screenshot_2023-10-24-23-46-00 /
+# 101128_141224(短日期) / PIC_20230116_232326835 等。
+# 结果带"来源"和"精度"，供冲突检测与人工核对使用。
+# -----------------------------------------------------------------------
+
+_DATE_MIN_TS = 946684800          # 2000-01-01，早于此视为无效
+
+
+def _date_valid(y: int, mo: int, d: int, h: int = 0, mi: int = 0, s: int = 0) -> Optional[tuple]:
+    """校验日期合法性并返回 (时间戳, 精度)；超出合理范围返回 None。"""
+    try:
+        dt = datetime(y, mo, d, h, mi, s)
+        ts = int(dt.timestamp())
+        if _DATE_MIN_TS <= ts <= time.time() + 86400:
+            return (ts, "second" if (h or mi or s) else "day")
+    except Exception:
+        pass
+    return None
+
+
+def _date_from_ms_token(token: str) -> Optional[tuple]:
+    """13 位毫秒 / 10 位秒时间戳 -> (时间戳, second)。"""
+    try:
+        n = int(token)
+        ts = n / 1000 if len(token) > 11 else n
+        if _DATE_MIN_TS <= ts <= time.time() + 86400:
+            return (int(ts), "second")
+    except Exception:
+        pass
+    return None
+
+
+def guess_date_from_name(name: str) -> tuple:
+    """从原始文件名推断日期。返回 (时间戳, 精度, 匹配串)。
+
+    精度：second=精确到秒 / day=年月日 / month=年月 / md=仅月日(需补年份) / none=无法推断。
+    """
+    text = str(name or "")
+    text2 = re.sub(r"^\d{3}_", "", text)  # 兼容测试样本加的 NNN_ 前缀
+
+    # 13 位毫秒时间戳（微信 mmexport、截图 ticket、promphoto）
+    for value in (text, text2):
+        m = re.search(r"(?<!\d)(1\d{12})(?!\d)", value)
+        if m:
+            r = _date_from_ms_token(m.group(1))
+            if r:
+                return (r[0], r[1], m.group(1))
+
+    # 14 位连续 YYYYMMDDHHMMSS
+    m = re.search(r"(?<!\d)(20\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?!\d)", text)
+    if m:
+        r = _date_valid(*(int(x) for x in m.groups()))
+        if r:
+            return (r[0], r[1], m.group(0))
+
+    # 带分隔符 YYYY-MM-DD-HH-MM-SS
+    m = re.search(r"(20\d{2})[-._](\d{1,2})[-._](\d{1,2})[-_ ](\d{1,2})[-._:](\d{2})[-._:](\d{2})", text)
+    if m:
+        r = _date_valid(*(int(x) for x in m.groups()))
+        if r:
+            return (r[0], r[1], m.group(0))
+
+    # YYYYMMDD_HHMMSS（含毫秒尾巴）
+    m = re.search(r"(?<!\d)(20\d{2})(\d{2})(\d{2})[_-](\d{2})(\d{2})(\d{2})(?:\d{1,3})?(?!\d)", text)
+    if m:
+        r = _date_valid(*(int(x) for x in m.groups()))
+        if r:
+            return (r[0], r[1], m.group(0))
+
+    # YYMMDD_HHMMSS
+    m = re.search(r"(?<!\d)(\d{2})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?!\d)", text)
+    if m:
+        yy, mo, d, h, mi, s = (int(x) for x in m.groups())
+        r = _date_valid(2000 + yy, mo, d, h, mi, s)
+        if r:
+            return (r[0], r[1], m.group(0))
+
+    # 中文年月日
+    m = re.search(r"(20\d{2})年(\d{1,2})月(\d{1,2})日", text)
+    if m:
+        r = _date_valid(*(int(x) for x in m.groups()))
+        if r:
+            return (r[0], r[1], m.group(0))
+
+    # 完整年月日（无时间）
+    for pat in (r"(?<!\d)(20\d{2})[-._](\d{1,2})[-._](\d{1,2})(?!\d)",
+                r"(?<!\d)(20\d{2})(\d{2})(\d{2})(?!\d)"):
+        m = re.search(pat, text)
+        if m:
+            r = _date_valid(*(int(x) for x in m.groups()))
+            if r:
+                return (r[0], r[1], m.group(0))
+
+    # 年月（保守：20YYMM 连续 6 位且后跟非数字，或 YYYY-MM）
+    m = re.search(r"(?<!\d)(20\d{2})[-._年]?(\d{1,2})(?!\d)", text)
+    if m:
+        y, mo = int(m.group(1)), int(m.group(2))
+        if 1 <= mo <= 12:
+            r = _date_valid(y, mo, 1)
+            if r:
+                return (r[0], "month", m.group(0))
+
+    # 仅月日：中文后紧跟 4 位数字（图像0805）或 MM-DD，供文件夹补年份
+    m = re.search(r"[\u4e00-\u9fff](0?[1-9]|1[0-2])(\d{2})(?!\d)", text)
+    if m:
+        mo, d = int(m.group(1)), int(m.group(2))
+        if 1 <= d <= 31:
+            return (mo * 100 + d, "md", m.group(0))
+    m = re.search(r"(?<!\d)(0?[1-9]|1[0-2])[-.](\d{2})(?!\d)", text)
+    if m:
+        mo, d = int(m.group(1)), int(m.group(2))
+        if 1 <= d <= 31:
+            return (mo * 100 + d, "md", m.group(0))
+    return (0, "none", "")
+
+
+def guess_date_from_folder(path: str) -> tuple:
+    """从各级文件夹名推断日期（越靠近文件的目录优先）。返回 (时间戳, 精度, 文件夹名)。"""
+    parts = list(Path(str(path)).parts)
+    for folder in reversed(parts[:-1]):
+        ts, prec, _ = guess_date_from_name(folder)
+        if prec in ("second", "day", "month"):
+            return (ts, prec, folder)
+    return (0, "none", "")
+
+
+def _combine_md(md_value: int, year_ts: int) -> Optional[tuple]:
+    """把"仅月日"与文件夹推断出的年份合成完整日期。"""
+    mo, d = md_value // 100, md_value % 100
+    y = datetime.fromtimestamp(year_ts).year
+    return _date_valid(y, mo, d)
+
+
+def _camera_serial(name: str) -> Optional[int]:
+    """提取相机序号（DSC_0000318 -> 318、IMG_4213 -> 4213），用于同组配对。"""
+    m = re.search(r"(?:DSC|IMG|PIC|CIMG|DSC_)[_ ]?0*(\d{2,6})", str(name), re.I)
+    return int(m.group(1)) if m else None
+
+
+def guess_date_from_group(name: str, siblings: list, own_serial: Optional[int] = None) -> tuple:
+    """同组推断：siblings 为 [(文件名, 已知时间戳), ...]，按序号最接近取值。
+
+    返回 (时间戳, 来源描述)；无可用同组返回 (0, '')。
+    """
+    known = []
+    for sib_name, sib_ts in siblings:
+        if not sib_ts:
+            continue
+        serial = _camera_serial(sib_name)
+        if serial is not None:
+            known.append((serial, int(sib_ts)))
+    if not known:
+        known = [(None, int(ts)) for n, ts in siblings if ts]
+    if not known:
+        return (0, "")
+    if own_serial is None:
+        ordered = sorted(ts for _, ts in known)
+        return (ordered[len(ordered) // 2], "同组中位日期")
+    known.sort(key=lambda pair: abs(pair[0] - own_serial))
+    return (known[0][1], f"同组序号{known[0][0]}")
+
+
+def resolve_date_sources(item: dict, dest: Path, db: Optional["Database"] = None) -> dict:
+    """汇总某文件的所有可用日期来源，返回结构化结果。
+
+    返回字段：
+      exif   - 文件内 EXIF 拍摄时间戳（0=无）
+      inferred - 文件名/文件夹/同组推断出的时间戳（0=无）
+      source - 推断来源描述（文件名/文件夹/同组…）
+      precision - 推断精度
+      final  - 最终采用的时间戳（EXIF 优先，冲突不擅自推翻）
+      conflict - 是否 EXIF 与推断不一致（差 > 2 天）
+      candidates - [(时间戳, 来源)] 全部候选，供人工核对
+    """
+    result = {"exif": 0, "inferred": 0, "source": "", "precision": "none",
+              "final": 0, "conflict": False, "candidates": []}
+    exif = read_exif_datetime(dest) if dest.exists() else 0
+    result["exif"] = exif
+    if exif:
+        result["candidates"].append((exif, "EXIF"))
+
+    name = item.get("name") or ""
+    path = item.get("path") or ""
+    nts, nprec, nmatched = guess_date_from_name(name)
+    fts, fprec, fmatched = guess_date_from_folder(path)
+
+    guessed = 0
+    source = ""
+    precision = "none"
+    if nts and nprec in ("second", "day", "month"):
+        guessed, source, precision = nts, f"文件名[{nmatched}]", nprec
+    elif nts and nprec == "md" and fts:
+        combined = _combine_md(nts, fts)
+        if combined:
+            guessed, source, precision = combined[0], f"月日+文件夹[{fmatched}]", combined[1]
+    elif fts:
+        guessed, source, precision = fts, f"文件夹[{fmatched}]", fprec
+
+    # 文件名、文件夹都推不出时，用同组相邻照片
+    if not guessed and db is not None:
+        parent = str(Path(path).parent)
+        siblings = []
+        try:
+            for other in db.all_items():
+                if str(Path(other.get("path") or "").parent) != parent:
+                    continue
+                if other.get("fsid") == item.get("fsid"):
+                    continue
+                ots, oprec, _ = guess_date_from_name(other.get("name") or "")
+                if not ots or oprec == "md":
+                    ots = int(other.get("shoot_time") or 0)
+                siblings.append((other.get("name") or "", ots))
+        except Exception:
+            siblings = []
+        gts, gsrc = guess_date_from_group(name, siblings, _camera_serial(name))
+        if gts:
+            guessed, source, precision = gts, gsrc, "group"
+
+    if guessed:
+        result["inferred"] = guessed
+        result["source"] = source
+        result["precision"] = precision
+        result["candidates"].append((guessed, source))
+
+    # 最终采用：默认 EXIF 优先（用户选择：冲突时都记录、不擅自推翻）
+    cloud = 0
+    try:
+        cloud = int(item.get("shoot_time") or 0)
+    except Exception:
+        pass
+    if cloud:
+        result["candidates"].append((cloud, "云端"))
+    final = exif or guessed or cloud
+    result["final"] = final
+    if exif and guessed and abs(exif - guessed) > 2 * 86400:
+        result["conflict"] = True
+    return result
+
+
 def _win_set_create_time(path: Path, ts: int) -> None:
     """Windows 下把文件创建时间也改成拍摄时间（用 ctypes，不引入第三方依赖）。"""
     if os.name != "nt":
@@ -1436,23 +1678,59 @@ def _win_set_create_time(path: Path, ts: int) -> None:
         pass
 
 
-def apply_local_dates(dest: Path, item: dict, log_cb=None, rel: str = "") -> int:
-    """把本地文件的时间改成拍摄时间。返回生效的时间戳，0 表示没有可用时间。"""
-    ts = 0
-    if dest.exists():
-        ts = read_exif_datetime(dest)
-    if not ts:
-        try:
-            ts = int(item.get("shoot_time") or 0)
-        except Exception:
-            ts = 0
+# 日期冲突记录线程锁 + 收集器（下载/批量补全时共用）
+_conflict_lock = threading.Lock()
+
+
+def record_date_conflict(item: dict, info: dict, store: Optional[list] = None) -> None:
+    """记录一条 EXIF 与推断日期冲突的记录（去重），可选写入外部列表。"""
+    if not info.get("conflict"):
+        return
+    row = {
+        "name": item.get("name") or "",
+        "path": item.get("path") or "",
+        "fsid": item.get("fsid") or "",
+        "exif": info["exif"], "inferred": info["inferred"], "source": info["source"],
+    }
+    with _conflict_lock:
+        if store is not None and not any(r["fsid"] == row["fsid"] for r in store):
+            store.append(row)
+
+
+def _fmt_ts(ts: int) -> str:
+    try:
+        ts = int(ts)
+        if ts <= 0:
+            return "无"
+        return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return "-"
+
+
+def apply_local_dates(dest: Path, item: dict, log_cb=None, rel: str = "",
+                      db: Optional["Database"] = None,
+                      conflict_store: Optional[list] = None) -> int:
+    """把本地文件的时间改成拍摄时间（智能推断版）。
+
+    返回生效的时间戳，0 表示没有可用时间。EXIF 与文件名推断冲突时，
+    默认采用 EXIF，但会把两个日期都记录到 conflict_store 并在日志醒目标出。
+    """
+    info = resolve_date_sources(item, dest, db=db)
+    ts = info["final"]
+    if info["conflict"]:
+        record_date_conflict(item, info, conflict_store)
+        if log_cb:
+            log_cb(f"[日期冲突] {rel or item.get('name') or dest.name}："
+                   f"EXIF={_fmt_ts(info['exif'])}，{info['source']}={_fmt_ts(info['inferred'])}"
+                   f"（已按 EXIF 写入，请人工核对）")
     if ts <= 0:
         return 0
     try:
         os.utime(dest, (ts, ts))
         _win_set_create_time(dest, ts)
         if log_cb:
-            log_cb(f"[时间] {rel or dest.name} → {datetime.fromtimestamp(ts):%Y-%m-%d %H:%M:%S}")
+            src = "EXIF" if info["exif"] else (info["source"] or "云端")
+            log_cb(f"[时间] {rel or dest.name} → {_fmt_ts(ts)}（来源：{src}）")
         return ts
     except Exception:
         return 0
@@ -1541,6 +1819,8 @@ class DownloadEngine:
         self._limiter_ceiling = max(1, int(cfg.get("concurrency", 8)))
         self._limiter = (AdaptiveLimiter(min(2, self._limiter_ceiling))
                          if source == "netdisk" else None)
+        # 日期冲突收集（EXIF 与文件名/同组推断不一致），供下载后导出核对清单
+        self.date_conflicts: list = []
 
     @staticmethod
     def _is_transient_error(exc: Exception) -> bool:
@@ -1670,7 +1950,7 @@ class DownloadEngine:
 
         if dest.exists() and expected and dest.stat().st_size == expected:
             self.db.mark_done(fsid, rel, expected)
-            apply_local_dates(dest, item)
+            apply_local_dates(dest, item, db=self.db, conflict_store=self.date_conflicts)
             self.log(f"[跳过] {rel}（本地已存在且大小一致）")
             return True
         if dest.exists() and dest.stat().st_size >= expected and expected > 0:
@@ -1749,7 +2029,7 @@ class DownloadEngine:
                     if actual_md5.lower() != str(item["md5"]).lower():
                         raise SizeMismatch("MD5 校验失败")
                 self.db.mark_done(fsid, rel, actual)
-                apply_local_dates(dest, item)
+                apply_local_dates(dest, item, db=self.db, conflict_store=self.date_conflicts)
                 with self.lock:
                     self.stats.bytes_done += actual
                 if self._limiter:
@@ -1854,7 +2134,8 @@ class DownloadEngine:
 def verify_local_files(db: Database, cfg: dict, log_cb: Optional[Callable[[str], None]] = None) -> dict:
     """检查本地已下载文件，结果写回任务库；同时把文件时间修正为拍摄时间。"""
     target = Path(cfg["download_dir"])
-    result = {"ok": 0, "missing": 0, "size_bad": 0, "md5_bad": 0, "time_fixed": 0}
+    result = {"ok": 0, "missing": 0, "size_bad": 0, "md5_bad": 0, "time_fixed": 0,
+              "conflicts": []}
     for item in db.all_items():
         if item["status"] != "done":
             continue
@@ -1885,14 +2166,77 @@ def verify_local_files(db: Database, cfg: dict, log_cb: Optional[Callable[[str],
             mtime = int(p.stat().st_mtime)
         except Exception:
             mtime = 0
-        fixed = apply_local_dates(p, item, log_cb=log_cb, rel=rel)
+        fixed = apply_local_dates(p, item, log_cb=log_cb, rel=rel,
+                                  db=db, conflict_store=result["conflicts"])
         if fixed and abs(mtime - fixed) > 600:
             result["time_fixed"] += 1
     if log_cb:
         log_cb(f"校验完成：正常 {result['ok']}，缺失 {result['missing']}，"
                f"大小不符 {result['size_bad']}，MD5 不符 {result['md5_bad']}，"
-               f"修正文件时间 {result['time_fixed']}")
+               f"修正文件时间 {result['time_fixed']}"
+               + (f"，日期冲突 {len(result['conflicts'])}（详见冲突清单）" if result["conflicts"] else ""))
     return result
+
+
+def rebuild_all_dates(db: Database, cfg: dict, log_cb: Optional[Callable[[str], None]] = None,
+                      progress_cb: Optional[Callable[[int, int], None]] = None) -> dict:
+    """批量补全拍摄日期：扫描所有已下载文件，用智能推断重新回写文件时间。
+
+    不检查大小/MD5，只重跑日期来源判断（EXIF > 文件名 > 文件夹 > 同组）。
+    返回 {scanned, fixed, no_date, conflicts:[...]}。
+    """
+    target = Path(cfg["download_dir"])
+    result = {"scanned": 0, "fixed": 0, "no_date": 0, "conflicts": []}
+    items = [it for it in db.all_items() if it["status"] == "done"]
+    total = len(items)
+    for idx, item in enumerate(items, 1):
+        rel = item.get("rel_path") or rel_path_for(item, cfg.get("organize", "年月"))
+        p = target / rel
+        if progress_cb and idx % 50 == 0:
+            progress_cb(idx, total)
+        if not p.exists():
+            continue
+        result["scanned"] += 1
+        try:
+            before = int(p.stat().st_mtime)
+        except Exception:
+            before = 0
+        fixed = apply_local_dates(p, item, log_cb=log_cb, rel=rel,
+                                  db=db, conflict_store=result["conflicts"])
+        if fixed > 0 and abs(before - fixed) > 60:
+            result["fixed"] += 1
+        elif fixed <= 0:
+            result["no_date"] += 1
+    if progress_cb:
+        progress_cb(total, total)
+    if log_cb:
+        log_cb(f"日期补全完成：扫描 {result['scanned']}，修正 {result['fixed']}，"
+               f"无可用日期 {result['no_date']}，"
+               f"日期冲突 {len(result['conflicts'])}")
+    return result
+
+
+def write_date_conflict_report(conflicts: list, out_dir: Path) -> Optional[Path]:
+    """把日期冲突清单导出为 UTF-8 BOM 的 CSV（Excel 可直接打开）。"""
+    if not conflicts:
+        return None
+    try:
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out = out_dir / "拍摄日期冲突清单.csv"
+        with open(out, "w", encoding="utf-8-sig", newline="") as f:
+            f.write("文件名,网盘路径,EXIF日期,推断日期,推断来源\n")
+            for r in conflicts:
+                def cell(v):
+                    return '"' + str(v or "").replace('"', '""') + '"'
+                f.write(",".join([
+                    cell(r.get("name")), cell(r.get("path")),
+                    cell(_fmt_ts(r.get("exif", 0))), cell(_fmt_ts(r.get("inferred", 0))),
+                    cell(r.get("source")),
+                ]) + "\n")
+        return out
+    except Exception:
+        return None
 
 
 def human_size(n: int) -> str:

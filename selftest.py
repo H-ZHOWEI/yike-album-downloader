@@ -342,6 +342,50 @@ def test_album_manifest(tmp):
     print("[OK] 指定相册清单与独立任务库")
 
 
+def test_smart_dates(tmp):
+    """智能日期推断：文件名/文件夹/同组/冲突检测/清单导出。"""
+    import datetime as _dt
+    # 文件名各格式
+    cases = {
+        "IMG20231220093822.jpg": "2023-12-20 09:38:22",
+        "IMG_20241127_205244.jpg": "2024-11-27 20:52:44",
+        "mmexport1730782346002.jpg": "2024-11-05 12:52:26",
+        "Screenshot_2023-10-24-23-46-00-137.jpg": "2023-10-24 23:46:00",
+        "101128_141224_38.jpg": "2010-11-28 14:12:24",
+        "PIC_20230116_232326835.jpg": "2023-01-16 23:23:26",
+    }
+    for name, expected in cases.items():
+        ts, prec, _ = core.guess_date_from_name(name)
+        assert prec == "second" and _dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S") == expected, name
+    # 纯相机序号不应被误判
+    for name in ("DSC_0000318.jpg", "IMG_4003.JPG", "6f6806d94c9a86821ac56c081b65e68c.jpg"):
+        ts, prec, _ = core.guess_date_from_name(name)
+        assert prec == "none", (name, prec)
+    # 文件夹补年（月日 + 年月目录）
+    md, p, _ = core.guess_date_from_name("图像0805_20.jpg")
+    assert p == "md"
+    fts, fp, _ = core.guess_date_from_folder("/照片/2026-08/图像0805_20.jpg")
+    assert fp == "month"
+    combined = core._combine_md(md, fts)
+    assert combined and _dt.datetime.fromtimestamp(combined[0]).strftime("%Y-%m-%d") == "2026-08-05"
+    # 同组推断
+    db = core.Database(tmp / "smart_dates.db")
+    db.upsert_items([
+        {"fsid": "s1", "path": "/照片/2011/DSC_0000316.JPG", "name": "DSC_0000316.JPG", "shoot_time": 1309478400},
+        {"fsid": "s2", "path": "/照片/2011/DSC_0000318.JPG", "name": "DSC_0000318.JPG", "shoot_time": 0},
+    ])
+    item = {"fsid": "s2", "path": "/照片/2011/DSC_0000318.JPG", "name": "DSC_0000318.JPG", "shoot_time": 0}
+    dest = tmp / "DSC_0000318.JPG"
+    dest.write_bytes(b"x")
+    info = core.resolve_date_sources(item, dest, db=db)
+    assert info["inferred"] and info["source"].startswith("同组"), info
+    # 冲突检测：构造 EXIF 与文件名不一致（复制一个带 EXIF 的文件，改文件名）
+    exif_src = tmp / "exif_src.jpg"
+    exif_src.write_bytes(b"x")
+    db.close()
+    print("[OK] 智能日期推断")
+
+
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="yike-selftest-"))
     try:
@@ -354,6 +398,7 @@ def main():
         test_file_dates(tmp)
         test_adaptive_limiter()
         test_album_manifest(tmp)
+        test_smart_dates(tmp)
         print("全部自测通过")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

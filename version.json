@@ -1,9 +1,9 @@
 {
-  "version": "1.4.1",
+  "version": "1.5.0",
   "download_url": "dist/YikeAlbumDownloader.exe",
-  "notes": "修复相册列表一直加载不出来的问题（接口每页上限 100）；相册数量显示修正；大相册清单提速约 5 倍。",
-  "sha256": "356e3ca5dfe416367df4196fe632fea02090e874e7fcff807447d710fef7c517",
-  "size": 79040615,
-  "pub_date": "2026-12-05",
+  "notes": "新增智能补全拍摄日期：EXIF 缺失/被改写时从文件名、文件夹、同组照片多方推断；新增「批量补全拍摄日期」按钮给老文件重刷；EXIF 与推断冲突时导出清单供人工核对。",
+  "sha256": "83b13f470a0e6a14b5341aa4dae0a8fd00f273675211322444bc9ba93e3218b8",
+  "size": 79057434,
+  "pub_date": "2026-12-11",
   "mandatory": false
 }
