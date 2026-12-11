@@ -184,9 +184,16 @@ class App:
         self.btn_stop = ttk.Button(ops, text="停止", command=self.on_stop, width=10, state="disabled")
         self.btn_stop.pack(side="left", padx=4)
         ttk.Button(ops, text="重试失败项", command=self.on_retry, width=12).pack(side="left", padx=4)
-        ttk.Button(ops, text="校验本地文件", command=self.on_verify, width=14).pack(side="left", padx=4)
-        ttk.Button(ops, text="批量补全拍摄日期", command=self.on_rebuild_dates, width=18).pack(side="left", padx=4)
         ttk.Button(ops, text="打开保存目录", command=self.on_open_dir, width=14).pack(side="left", padx=4)
+
+        # 校验/补全日期区（第二行，含可处理任意目录的“扫描文件夹”）
+        ops2 = ttk.Frame(ops)
+        ops2.pack(fill="x", pady=(8, 0))
+        ttk.Button(ops2, text="校验本地文件", command=self.on_verify, width=14).pack(side="left", padx=4)
+        ttk.Button(ops2, text="批量补全拍摄日期", command=self.on_rebuild_dates, width=18).pack(side="left", padx=4)
+        ttk.Button(ops2, text="扫描文件夹补全日期", command=self.on_scan_dir_dates, width=20).pack(side="left", padx=4)
+        ttk.Label(ops2, text="（扫描文件夹可处理任意目录的图片视频，不限于本软件下载）",
+                  foreground="#666").pack(side="left", padx=(4, 0))
 
         # 分批下载区
         batchf = ttk.LabelFrame(self.main_frame, text="4. 分批下载（本地空间不够时，先下一批备份走再下下一批）", padding=10)
@@ -962,10 +969,46 @@ class App:
 
         def work():
             try:
+                self._ui(self.log,
+                         "开始校验本地文件（仅核对本软件下载并登记过的文件；"
+                         "其他来源的目录请用「扫描文件夹补全日期」）", "ok")
                 core.verify_local_files(self.db, self.cfg, log_cb=self.log)
                 self._ui(self._refresh_stats)
             except Exception as exc:
                 self._ui(self.log, f"校验失败：{exc}", "bad")
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_scan_dir_dates(self) -> None:
+        """扫描任意文件夹，补全图片/视频拍摄日期（不限于本软件下载的文件）。"""
+        init = self.cfg.get("download_dir", "") or str(Path.home())
+        d = filedialog.askdirectory(title="选择要扫描并补全拍摄日期的文件夹", initialdir=init)
+        if not d:
+            return
+        recursive = messagebox.askyesno(
+            "是否包含子文件夹",
+            f"是否递归扫描「{Path(d).name}」下所有子文件夹？\n\n"
+            "选“是”：扫描整个目录树（推荐，相册一般按年月分子文件夹）；\n"
+            "选“否”：只扫描这一层。")
+        if not messagebox.askokcancel(
+                "扫描文件夹补全日期",
+                "将扫描所选文件夹中的所有图片/视频：\n\n"
+                "• 本身已有拍摄日期的，原样保留、不做任何改动；\n"
+                "• 没有拍摄日期的，用文件名、文件夹名、同目录相邻文件推断补全；\n"
+                "• 只改文件时间，不动图片内容和 EXIF。\n\n"
+                "本功能不依赖下载任务库，任何来源的文件都能处理。确定继续吗？"):
+            return
+
+        def work():
+            try:
+                self._ui(self.log,
+                         f"开始扫描文件夹：{d}（{'含子文件夹' if recursive else '仅当前层'}）", "ok")
+                res = core.scan_dir_dates(d, log_cb=self.log, recursive=recursive)
+                self._ui(self.log,
+                         f"扫描完成：共 {res['scanned']} 个，已有拍摄日期 {res['has_exif']}（未改动），"
+                         f"本次补全 {res['fixed']}，无法推断 {res['no_date']}。", "ok")
+            except Exception as exc:
+                self._ui(self.log, f"扫描失败：{exc}", "bad")
 
         threading.Thread(target=work, daemon=True).start()
 

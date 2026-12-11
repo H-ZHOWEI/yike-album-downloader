@@ -414,6 +414,41 @@ def test_smart_dates(tmp):
     print("[OK] 智能日期推断")
 
 
+def test_scan_dir_dates(tmp):
+    """扫描任意目录补全日期：有EXIF不改、无EXIF按文件名/文件夹/同组补、无关文件不硬套。"""
+    import datetime as _dt
+    root = tmp / "scan_dir"
+    (root / "2026-08").mkdir(parents=True, exist_ok=True)
+    (root / "grp").mkdir(parents=True, exist_ok=True)
+
+    def w(p, data):
+        p.write_bytes(data)
+
+    w(root / "a_has_exif.jpg", b"Exif\x00\x00 2020:01:02 03:04:05 JPEG")
+    w(root / "IMG20231220093822.jpg", b"\xff\xd8 no exif")
+    w(root / "2026-08" / "图像0805_20.jpg", b"\xff\xd8 no exif")
+    w(root / "grp" / "DSC_0000316.JPG", b"Exif\x00\x00 2011:07:01 12:00:00 JPEG")
+    w(root / "grp" / "DSC_0000318.JPG", b"\xff\xd8 no exif")
+    w(root / "abc.jpg", b"\xff\xd8 nothing")
+    before = {p.name: int(p.stat().st_mtime) for p in root.rglob("*") if p.is_file()}
+
+    res = core.scan_dir_dates(root)
+    assert res["scanned"] == 6 and res["has_exif"] == 2 and res["fixed"] == 3 and res["no_date"] == 1, res
+
+    def mts(name):
+        p = next(x for x in root.rglob(name))
+        return _dt.datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+
+    assert mts("IMG20231220093822.jpg") == "2023-12-20 09:38:22"
+    assert mts("图像0805_20.jpg").startswith("2026-08-05")
+    assert mts("DSC_0000318.JPG") == "2011-07-01 12:00:00"
+    # 有 EXIF 的、以及无关的无日期文件都不应被改动
+    for name in ("a_has_exif.jpg", "DSC_0000316.JPG", "abc.jpg"):
+        p = next(x for x in root.rglob(name))
+        assert int(p.stat().st_mtime) == before[name], name
+    print("[OK] 目录扫描补全日期")
+
+
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="yike-selftest-"))
     try:
@@ -427,6 +462,7 @@ def main():
         test_adaptive_limiter()
         test_album_manifest(tmp)
         test_smart_dates(tmp)
+        test_scan_dir_dates(tmp)
         print("全部自测通过")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

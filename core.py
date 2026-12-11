@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import os
@@ -2229,6 +2230,122 @@ def rebuild_all_dates(db: Database, cfg: dict, log_cb: Optional[Callable[[str], 
         if result["conflicts"]:
             msg += f"，日期冲突 {len(result['conflicts'])}"
         log_cb(msg)
+    return result
+
+
+MEDIA_EXT = IMAGE_EXT | VIDEO_EXT
+
+
+def _infer_local_date(p: Path, group: Optional[tuple]) -> tuple:
+    """对没有 EXIF 的本地文件，按 文件名 > 文件夹名 > 同目录相邻文件 推断日期。
+
+    group = (sorted_dates, [(serial, ts) 按 serial 升序], [serial 升序列表])，可为 None。
+    返回 (时间戳, 来源描述)；推断不出返回 (0, '')。
+    """
+    ts, prec, matched = guess_date_from_name(p.name)
+    if ts and prec in ("second", "day", "month"):
+        return ts, f"文件名[{matched}]"
+    if ts and prec == "md":
+        fts, _fprec, fmatched = guess_date_from_folder(str(p))
+        if fts:
+            combined = _combine_md(ts, fts)
+            if combined:
+                return combined[0], f"月日+文件夹[{fmatched}]"
+    fts, _fprec, fmatched = guess_date_from_folder(str(p))
+    if fts:
+        return fts, f"文件夹[{fmatched}]"
+    # 同目录相邻文件：只对带相机序号的文件（DSC_0000318 / IMG_4003 这类）按序号就近取值；
+    # 没有序号的无关文件不硬套同组日期，避免乱写时间。
+    if group:
+        _sorted_dates, serial_pairs, serial_keys = group
+        own = _camera_serial(p.name)
+        if own is not None and serial_keys:
+            i = bisect.bisect_left(serial_keys, own)
+            cand = [j for j in (i - 1, i) if 0 <= j < len(serial_keys)]
+            if cand:
+                best = min(cand, key=lambda j: abs(serial_keys[j] - own))
+                return serial_pairs[best][1], f"同组序号{serial_pairs[best][0]}"
+    return 0, ""
+
+
+def scan_dir_dates(root, log_cb=None, progress_cb=None, recursive: bool = True) -> dict:
+    """扫描任意目录下所有图片/视频，回写拍摄日期（不依赖任务库）。
+
+    任何来源的文件都能处理，规则与下载流程一致：文件本身有拍摄日期（EXIF）
+    就跳过、不改动；没有的，用 本地文件名 > 所在文件夹名 > 同目录相邻文件 推断补全。
+    返回 {scanned, has_exif, fixed, no_date}。
+    """
+    root = Path(root)
+    if not root.exists() or not root.is_dir():
+        raise FileNotFoundError(str(root))
+    files = []
+    iterator = root.rglob("*") if recursive else root.iterdir()
+    for p in iterator:
+        try:
+            if p.is_file() and p.suffix.lower() in MEDIA_EXT:
+                files.append(p)
+        except OSError:
+            continue
+    total = len(files)
+    result = {"scanned": 0, "has_exif": 0, "fixed": 0, "no_date": 0}
+
+    # 第一遍：读取每个文件的 EXIF（只读头部 256KB，避免大文件整段读入拖慢）
+    exif_map = {}
+    for idx, p in enumerate(files, 1):
+        if progress_cb and idx % 100 == 0:
+            progress_cb(idx, total)
+        try:
+            exif_map[str(p)] = read_exif_datetime(p, scan_bytes=262144)
+        except Exception:
+            exif_map[str(p)] = 0
+
+    # 构建每个目录的「已知日期」缓存（EXIF 优先，其次文件名推断），供同组推断使用
+    group_known = {}
+    for p in files:
+        ts = exif_map.get(str(p)) or 0
+        if not ts:
+            nts, nprec, _ = guess_date_from_name(p.name)
+            if nts and nprec in ("second", "day", "month"):
+                ts = nts
+        if ts:
+            group_known.setdefault(str(p.parent), []).append((p.name, ts))
+    group_cache = {}
+    for d, known in group_known.items():
+        sorted_dates = sorted(t for _n, t in known)
+        serial_pairs = sorted(
+            ((_camera_serial(n), t) for n, t in known if _camera_serial(n) is not None),
+            key=lambda kv: kv[0])
+        group_cache[d] = (sorted_dates, serial_pairs, [k for k, _t in serial_pairs])
+
+    # 第二遍：有 EXIF 的跳过不改；没有的按 文件名/文件夹/同组 推断补全
+    for p in files:
+        result["scanned"] += 1
+        if exif_map.get(str(p)):
+            result["has_exif"] += 1
+            continue
+        ts, src = _infer_local_date(p, group_cache.get(str(p.parent)))
+        if ts <= 0:
+            result["no_date"] += 1
+            continue
+        try:
+            before = int(p.stat().st_mtime)
+        except Exception:
+            before = 0
+        if abs(before - ts) <= 60:
+            continue
+        try:
+            os.utime(p, (ts, ts))
+            _win_set_create_time(p, ts)
+            result["fixed"] += 1
+            if log_cb:
+                log_cb(f"[补全] {p.name} → {_fmt_ts(ts)}（{src}）")
+        except Exception:
+            pass
+    if progress_cb:
+        progress_cb(total, total)
+    if log_cb:
+        log_cb(f"目录扫描完成：{total} 个图片/视频，已有拍摄日期 {result['has_exif']}（未改动），"
+               f"本次补全 {result['fixed']}，无法推断 {result['no_date']}")
     return result
 
 
