@@ -379,10 +379,38 @@ def test_smart_dates(tmp):
     dest.write_bytes(b"x")
     info = core.resolve_date_sources(item, dest, db=db)
     assert info["inferred"] and info["source"].startswith("同组"), info
-    # 冲突检测：构造 EXIF 与文件名不一致（复制一个带 EXIF 的文件，改文件名）
-    exif_src = tmp / "exif_src.jpg"
-    exif_src.write_bytes(b"x")
     db.close()
+
+    # 关键规则：文件本身有拍摄日期 -> 直接采用，不推断、不改动
+    exif_dest = tmp / "IMG20231220093822.jpg"
+    exif_dest.write_bytes(b"Exif\x00\x00 2020:01:02 03:04:05 JPEG")
+    exif_item = {"fsid": "e1", "path": "/照片/2023/IMG20231220093822.jpg",
+                 "name": "IMG20231220093822.jpg", "shoot_time": 1700000000}
+    ei = core.resolve_date_sources(exif_item, exif_dest)
+    assert ei["exif"] == int(_dt.datetime(2020, 1, 2, 3, 4, 5).timestamp()), ei
+    assert ei["final"] == ei["exif"] and ei["inferred"] == 0 and ei["conflict"] is False, ei
+
+    # 批量补全：有拍摄日期的跳过（has_exif），没拍摄日期的才补（fixed）
+    dl = tmp / "rebuild_dl"
+    dl.mkdir(exist_ok=True)
+    a_bytes = b"Exif\x00\x00 2020:01:02 03:04:05 JPEG"
+    b_bytes = b"no-exif-here"
+    (dl / "a.jpg").write_bytes(a_bytes)
+    (dl / "b.jpg").write_bytes(b_bytes)
+    db2 = core.Database(tmp / "rebuild.db")
+    db2.upsert_items([
+        {"fsid": "r1", "path": "/p/IMG20231220093822.jpg", "name": "IMG20231220093822.jpg",
+         "size": len(a_bytes), "md5": "", "date_text": "", "shoot_time": 0,
+         "media_type": "photo", "ext": "jpg", "rel_path": "a.jpg"},
+        {"fsid": "r2", "path": "/p/IMG_20241127_205244.jpg", "name": "IMG_20241127_205244.jpg",
+         "size": len(b_bytes), "md5": "", "date_text": "", "shoot_time": 0,
+         "media_type": "photo", "ext": "jpg", "rel_path": "b.jpg"},
+    ])
+    db2.conn.execute("UPDATE items SET status='done'")
+    db2.conn.commit()
+    rb = core.rebuild_all_dates(db2, {"download_dir": str(dl), "organize": "年月"})
+    assert rb["has_exif"] == 1 and rb["fixed"] >= 1, rb
+    db2.close()
     print("[OK] 智能日期推断")
 
 

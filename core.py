@@ -1577,21 +1577,28 @@ def guess_date_from_group(name: str, siblings: list, own_serial: Optional[int] =
 def resolve_date_sources(item: dict, dest: Path, db: Optional["Database"] = None) -> dict:
     """汇总某文件的所有可用日期来源，返回结构化结果。
 
+    规则（v1.5.1）：文件本身有 EXIF 拍摄日期时，直接采用、立即返回——
+    不推断、不检测冲突、不改变原日期。只有「没有拍摄日期」的文件，
+    才用 文件名/文件夹/同组/云端 推断补全。
+
     返回字段：
       exif   - 文件内 EXIF 拍摄时间戳（0=无）
       inferred - 文件名/文件夹/同组推断出的时间戳（0=无）
       source - 推断来源描述（文件名/文件夹/同组…）
       precision - 推断精度
-      final  - 最终采用的时间戳（EXIF 优先，冲突不擅自推翻）
-      conflict - 是否 EXIF 与推断不一致（差 > 2 天）
-      candidates - [(时间戳, 来源)] 全部候选，供人工核对
+      final  - 最终采用的时间戳
+      conflict - 恒为 False（新规则下不会产生冲突）
+      candidates - [(时间戳, 来源)] 全部候选
     """
     result = {"exif": 0, "inferred": 0, "source": "", "precision": "none",
               "final": 0, "conflict": False, "candidates": []}
     exif = read_exif_datetime(dest) if dest.exists() else 0
     result["exif"] = exif
     if exif:
+        # 文件本身已有拍摄日期：直接采用，不做任何推断或改动
         result["candidates"].append((exif, "EXIF"))
+        result["final"] = exif
+        return result
 
     name = item.get("name") or ""
     path = item.get("path") or ""
@@ -1636,7 +1643,7 @@ def resolve_date_sources(item: dict, dest: Path, db: Optional["Database"] = None
         result["precision"] = precision
         result["candidates"].append((guessed, source))
 
-    # 最终采用：默认 EXIF 优先（用户选择：冲突时都记录、不擅自推翻）
+    # 最终采用：到这一步说明文件本身没有拍摄日期，用推断结果或云端时间兜底
     cloud = 0
     try:
         cloud = int(item.get("shoot_time") or 0)
@@ -1644,10 +1651,7 @@ def resolve_date_sources(item: dict, dest: Path, db: Optional["Database"] = None
         pass
     if cloud:
         result["candidates"].append((cloud, "云端"))
-    final = exif or guessed or cloud
-    result["final"] = final
-    if exif and guessed and abs(exif - guessed) > 2 * 86400:
-        result["conflict"] = True
+    result["final"] = guessed or cloud
     return result
 
 
@@ -1709,13 +1713,16 @@ def _fmt_ts(ts: int) -> str:
 
 def apply_local_dates(dest: Path, item: dict, log_cb=None, rel: str = "",
                       db: Optional["Database"] = None,
-                      conflict_store: Optional[list] = None) -> int:
-    """把本地文件的时间改成拍摄时间（智能推断版）。
+                      conflict_store: Optional[list] = None,
+                      info: Optional[dict] = None) -> int:
+    """把本地文件的时间改成拍摄时间。
 
-    返回生效的时间戳，0 表示没有可用时间。EXIF 与文件名推断冲突时，
-    默认采用 EXIF，但会把两个日期都记录到 conflict_store 并在日志醒目标出。
+    返回生效的时间戳，0 表示没有可用时间。规则：文件本身有拍摄日期就直接用；
+    没有拍摄日期才用文件名/文件夹/同组推断补全。info 若已算好可直接传入，
+    避免重复读取 EXIF。
     """
-    info = resolve_date_sources(item, dest, db=db)
+    if info is None:
+        info = resolve_date_sources(item, dest, db=db)
     ts = info["final"]
     if info["conflict"]:
         record_date_conflict(item, info, conflict_store)
@@ -2180,13 +2187,14 @@ def verify_local_files(db: Database, cfg: dict, log_cb: Optional[Callable[[str],
 
 def rebuild_all_dates(db: Database, cfg: dict, log_cb: Optional[Callable[[str], None]] = None,
                       progress_cb: Optional[Callable[[int, int], None]] = None) -> dict:
-    """批量补全拍摄日期：扫描所有已下载文件，用智能推断重新回写文件时间。
+    """批量补全拍摄日期：只处理「没有拍摄日期」的文件。
 
-    不检查大小/MD5，只重跑日期来源判断（EXIF > 文件名 > 文件夹 > 同组）。
-    返回 {scanned, fixed, no_date, conflicts:[...]}。
+    文件本身有 EXIF 拍摄日期的，一律跳过、不改动（用户要求）。
+    只对没有拍摄日期的文件，用 文件名 > 文件夹 > 同组 推断补全。
+    返回 {scanned, has_exif, fixed, no_date, conflicts:[...]}。
     """
     target = Path(cfg["download_dir"])
-    result = {"scanned": 0, "fixed": 0, "no_date": 0, "conflicts": []}
+    result = {"scanned": 0, "has_exif": 0, "fixed": 0, "no_date": 0, "conflicts": []}
     items = [it for it in db.all_items() if it["status"] == "done"]
     total = len(items)
     for idx, item in enumerate(items, 1):
@@ -2197,22 +2205,30 @@ def rebuild_all_dates(db: Database, cfg: dict, log_cb: Optional[Callable[[str], 
         if not p.exists():
             continue
         result["scanned"] += 1
+        info = resolve_date_sources(item, p, db=db)
+        if info["exif"]:
+            # 本身已有拍摄日期：跳过，完全不改动
+            result["has_exif"] += 1
+            continue
         try:
             before = int(p.stat().st_mtime)
         except Exception:
             before = 0
         fixed = apply_local_dates(p, item, log_cb=log_cb, rel=rel,
-                                  db=db, conflict_store=result["conflicts"])
-        if fixed > 0 and abs(before - fixed) > 60:
-            result["fixed"] += 1
-        elif fixed <= 0:
+                                  db=db, conflict_store=result["conflicts"], info=info)
+        if fixed > 0:
+            if abs(before - fixed) > 60:
+                result["fixed"] += 1
+        else:
             result["no_date"] += 1
     if progress_cb:
         progress_cb(total, total)
     if log_cb:
-        log_cb(f"日期补全完成：扫描 {result['scanned']}，修正 {result['fixed']}，"
-               f"无可用日期 {result['no_date']}，"
-               f"日期冲突 {len(result['conflicts'])}")
+        msg = (f"日期补全完成：扫描 {result['scanned']}，其中已有拍摄日期 {result['has_exif']}（未改动），"
+               f"本次补全 {result['fixed']}，无法推断 {result['no_date']}")
+        if result["conflicts"]:
+            msg += f"，日期冲突 {len(result['conflicts'])}"
+        log_cb(msg)
     return result
 
 

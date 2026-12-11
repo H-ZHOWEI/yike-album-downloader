@@ -862,17 +862,6 @@ class App:
                 else:
                     self.log("本轮下载结束。", "ok")
 
-                # 日期冲突：EXIF 与文件名/同组推断不一致，导出清单供人工核对
-                try:
-                    conflicts = list(self.engine.date_conflicts) if self.engine else []
-                except Exception:
-                    conflicts = []
-                if conflicts:
-                    report = core.write_date_conflict_report(
-                        conflicts, Path(self.cfg.get("download_dir", "")))
-                    self.log(f"发现 {len(conflicts)} 个日期冲突（EXIF 与文件名/同组不一致），"
-                             f"已按 EXIF 保留，清单：{report}", "warn")
-
             self._ui(reset)
 
         threading.Thread(target=monitor, daemon=True).start()
@@ -981,45 +970,22 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def on_rebuild_dates(self) -> None:
-        """批量补全拍摄日期：用 EXIF/文件名/文件夹/同组重新回写已下载文件时间。"""
+        """批量补全拍摄日期：只补没有拍摄日期的文件，已有拍摄日期的不动。"""
         self.on_save_config()
         if not messagebox.askokcancel(
                 "批量补全拍摄日期",
-                "将扫描当前数据源已下载的全部文件，用新规则（文件名日期、文件夹、同组照片）"
-                "重新判断并回写文件时间。\n\n"
-                "• EXIF 与推断不一致的文件不会擅自改动，只列入冲突清单供你核对；\n"
-                "• 纯相机序号文件会用同文件夹相邻照片的日期推断；\n"
+                "将扫描当前数据源已下载的全部文件：\n\n"
+                "• 本身已有拍摄日期的文件，原样保留、不做任何改动；\n"
+                "• 只对没有拍摄日期的文件，用文件名日期、文件夹名、同组相邻照片推断补全；\n"
                 "• 只改文件时间，不改动任何图片内容。\n\n"
                 "确定继续吗？"):
             return
 
         def work():
             try:
-                self._ui(self.log, "开始批量补全拍摄日期，请稍候…", "ok")
-                result = core.rebuild_all_dates(self.db, self.cfg, log_cb=self.log)
-                conflicts = result.get("conflicts") or []
-                report = core.write_date_conflict_report(conflicts, Path(self.cfg.get("download_dir", "")))
+                self._ui(self.log, "开始批量补全拍摄日期（仅处理没有拍摄日期的文件），请稍候…", "ok")
+                core.rebuild_all_dates(self.db, self.cfg, log_cb=self.log)
                 self._ui(self._refresh_stats)
-                if conflicts:
-                    self._ui(self.log,
-                             f"日期补全完成：修正 {result['fixed']} 个，"
-                             f"冲突 {len(conflicts)} 个（已按 EXIF 保留）。"
-                             + (f"冲突清单：{report}" if report else ""), "warn")
-                    if report:
-                        def ask_open(rpt=report, n=len(conflicts)):
-                            if messagebox.askyesno(
-                                    "有日期冲突需人工核对",
-                                    f"发现 {n} 个文件的 EXIF 日期与文件名/同组推断不一致，"
-                                    f"已按 EXIF 保留原日期。\n\n冲突清单已导出：\n{rpt}\n\n是否现在打开？"):
-                                try:
-                                    os.startfile(str(rpt))
-                                except Exception:
-                                    pass
-                        self._ui(ask_open)
-                else:
-                    self._ui(self.log,
-                             f"日期补全完成：修正 {result['fixed']} 个，无可用日期 "
-                             f"{result['no_date']} 个，未发现冲突。", "ok")
             except Exception as exc:
                 self._ui(self.log, f"补全失败：{exc}", "bad")
 
