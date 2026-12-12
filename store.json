@@ -16,5 +16,6 @@
   "homepage": "https://github.com/H-ZHOWEI/yike-album-downloader",
   "fallback": {
     "pc": "dist/YikeAlbumDownloader.exe"
-  }
+  },
+  "release_date": "2026-12-02"
 }
